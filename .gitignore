@@ -3,3 +3,7 @@ dist/
 .musugi/
 *.log
 .DS_Store
+
+# Local tooling state and session transcripts: never published
+.commandcode/
+qwen-code-export-*.md

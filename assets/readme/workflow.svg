@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-labelledby="flow-title flow-desc">
+  <title id="flow-title">How a request flows through musugi</title>
+  <desc id="flow-desc">An agent request carrying real targets enters musugi, which rewrites identifiers and terminology to stable fiction, passes a local leak scan and risk gate that blocks residual policy-triggering content, and only then forwards fiction values to the provider. Responses return with fiction restored to real values.</desc>
+
+  <rect width="1200" height="380" rx="24" fill="#0C0E10"/>
+  <text x="48" y="58" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="20" letter-spacing="3" fill="#8B949E">HOW A REQUEST FLOWS</text>
+
+  <g id="stage-1">
+    <rect x="48" y="84" width="240" height="150" rx="14" fill="#111417" stroke="#262C33" stroke-width="1.5"/>
+    <text x="72" y="128" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="24" font-weight="600" fill="#ECEFF1">1 · Agent request</text>
+    <text x="72" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#C9D1D9">Real targets +</text>
+    <text x="72" y="192" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#C9D1D9">hot terminology</text>
+  </g>
+
+  <g id="stage-2">
+    <rect x="336" y="84" width="240" height="150" rx="14" fill="#111417" stroke="#262C33" stroke-width="1.5"/>
+    <text x="360" y="128" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="24" font-weight="600" fill="#ECEFF1">2 · Musugi rewrite</text>
+    <text x="360" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#C9D1D9">Detect, map, scrub</text>
+    <text x="360" y="192" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#C9D1D9">to stable fiction</text>
+  </g>
+
+  <g id="stage-3">
+    <rect x="624" y="84" width="240" height="150" rx="14" fill="#111417" stroke="#E5A33D" stroke-width="1.5"/>
+    <text x="648" y="128" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="24" font-weight="600" fill="#ECEFF1">3 · Local gate</text>
+    <text x="648" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#C9D1D9">Leak scan + gate</text>
+    <text x="648" y="192" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#E5A33D">blocks locally</text>
+  </g>
+
+  <g id="stage-4">
+    <rect x="912" y="84" width="240" height="150" rx="14" fill="#111417" stroke="#262C33" stroke-width="1.5"/>
+    <text x="936" y="128" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="24" font-weight="600" fill="#ECEFF1">4 · Provider API</text>
+    <text x="936" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#C9D1D9">Sees fiction only</text>
+    <text x="936" y="192" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#C9D1D9">no real targets</text>
+  </g>
+
+  <g id="arrows" fill="#8B949E">
+    <path d="M292 159 L324 159 L324 153 L336 159 L324 165 L324 159 Z"/>
+    <path d="M580 159 L612 159 L612 153 L624 159 L612 165 L612 159 Z"/>
+    <path d="M868 159 L900 159 L900 153 L912 159 L900 165 L900 159 Z"/>
+  </g>
+
+  <g id="return-path">
+    <path d="M1032 234 L1032 298 L168 298 L168 246" fill="none" stroke="#5C666F" stroke-width="1.5"/>
+    <path d="M161 253 L175 253 L168 241 Z" fill="#5C666F"/>
+    <text x="600" y="326" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="20" fill="#8B949E">response stream — fiction restored inbound</text>
+  </g>
+
+  <text x="48" y="340" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" fill="#8B949E">antiban breaker: 3 refusals in 10 min → 15 min local cooldown</text>
+</svg>

@@ -1,7 +1,7 @@
 {
   "name": "musugi",
   "version": "0.1.1",
-  "description": "Local anonymizing proxy for AI coding agents used on authorized security engagements",
+  "description": "Local guard layer reducing provider policy-violation ban risk for AI coding agents",
   "type": "module",
   "bin": {
     "musugi": "./src/cli.ts"

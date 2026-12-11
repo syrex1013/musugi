@@ -316,11 +316,14 @@ function main(): void {
       console.log(`musugi ${VERSION} (node ${process.version})`);
       return;
     case "help":
-    case undefined:
     case "--help":
     case "-h":
       printUsage();
       return;
+    case undefined:
+      // Bare `musugi` is the one-command path: launch Muse interactively
+      // through the proxy (same as `musugi run` with no arguments).
+      return cmdRun(args);
     default:
       console.error(`musugi: unknown command: ${command}`);
       printUsage();

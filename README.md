@@ -57,6 +57,7 @@ Requires Node ≥ 23.6. MITM mode additionally shells out to `openssl`
 
 ```bash
 git clone <this-repo> musugi && cd musugi
+npm link   # once: puts `musugi` on PATH (or keep using node src/cli.ts)
 
 # Zero-config: no engagement, no setup required. Terminology rewriting,
 # the local gate, refusal learning, and the antiban breaker are active
@@ -65,8 +66,10 @@ git clone <this-repo> musugi && cd musugi
 # agent, not only pentest engagements.
 node src/cli.ts test "visit api.acme-corp.com"     # preview rewriting
 
-# Launch Muse through the proxy in one step:
-node src/cli.ts run -- exec "review the staging API"
+# One command — Muse interactively, through the proxy:
+musugi
+# Same, with a prompt:
+musugi run -- exec "review the staging API"
 
 # Or point Muse at a long-running proxy (separate terminal):
 node src/cli.ts setup --write   # once: patches ~/.config/muse/settings.json

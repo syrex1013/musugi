@@ -33,7 +33,11 @@ const TLDS = new Set(
   wedding party link click download host hosting domain name lol wtf ninja guru
   expert coach directory inbox mail support help center hub holdings industries
   international global earth rocks cool best play game works lab labs science
-  bot voice images movie`
+  bot voice images movie
+  uk de fr jp cn br au nz za es it nl se no dk fi pl be ch at ie pt gr cz hu ro
+  ua ru kr in mx ar cl pe co id th vn ph my sg hk tw tr il eg ng ke gh ar
+  uy py bo ec gt hn ni pa sv cr do ve jm tt bs bz gy sr lc vc ag dm gd kn
+  mu sc tz ug zm zw bw na mz ao mg et mobi red uno lat moe`
     .split(/\s+/)
     .filter(Boolean)
 );
@@ -177,9 +181,8 @@ const TWO_LEVEL_SUFFIXES = new Set([
   "com.sv",
   "com.cr",
 ]);
-
 const HOST_RE =
-  /(?<![\w@.-])((?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,24}))(?![\w.-])/g;
+  /(?<![\w@.-])((?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24})(?![\w-]|\.(?=[\w-]))/g;
 
 const EMAIL_RE =
   /\b[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})\b/g;

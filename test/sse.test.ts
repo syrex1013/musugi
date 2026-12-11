@@ -86,3 +86,39 @@ test("SSE holdback remaps fiction split across deltas", () => {
   assert.match(output, /api\.acme-corp\.com/);
   assert.doesNotMatch(output, new RegExp(fiction.replace(/\./g, "\\.")));
 });
+
+test("held tail merges into last content block before [DONE]", () => {
+  const rewriter = makeRewriter();
+  rewriter.addMapping("domain", "api.acme-corp.com");
+  const stream = new SSEStreamRewriter(
+    (value) => rewriter.inboundText(value),
+    { patterns: () => rewriter.inboundPatterns() }
+  );
+  let output = stream.push('data: {"delta":"api.devtarget.lo"}\n\n');
+  output += stream.push("data: [DONE]\n\n");
+  output += stream.flush();
+  assert.ok(output.trimEnd().endsWith("data: [DONE]"));
+  assert.ok(output.indexOf("api.devtarget.lo") < output.indexOf("[DONE]"));
+  assert.ok(output.indexOf("api.devtarget.lo") > -1);
+});
+
+test("holdback state does not bleed across logical strings", () => {
+  const rewriter = makeRewriter();
+  rewriter.addMapping("domain", "api.acme-corp.com");
+  const stream = new SSEStreamRewriter(
+    (value) => rewriter.inboundText(value),
+    { patterns: () => rewriter.inboundPatterns() }
+  );
+  let output = stream.push('data: {"delta":"api.devtarget.lo"}\n\n');
+  output += stream.push('data: {"arguments":"{\\"q\\":1}"}\n\n');
+  output += stream.flush();
+  assert.doesNotMatch(output, /api\.devtarget\.lo\{/);
+  let argumentsValue: string | undefined;
+  for (const block of output.split("\n\n")) {
+    const line = block.split("\n").find((entry) => entry.startsWith("data: "));
+    if (!line) continue;
+    const parsed = JSON.parse(line.slice(6)) as { arguments?: string };
+    if (parsed.arguments !== undefined) argumentsValue = parsed.arguments;
+  }
+  assert.equal(argumentsValue, '{"q":1}');
+});

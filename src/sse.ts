@@ -1,4 +1,4 @@
-import { walkStrings } from "./jsonwalk.ts";
+import { rewriteJsonText, walkStrings } from "./jsonwalk.ts";
 
 const HOLDBACK_KEYS = new Set([
   "delta",
@@ -39,6 +39,11 @@ export function rewriteSSEBlock(
   const data = dataLines.join("\n");
   if (data.trim() === "[DONE]") {
     outLines.push("data: [DONE]");
+    return outLines.join("\n");
+  }
+  const transformed = rewriteJsonText(data, map);
+  if (transformed !== null) {
+    outLines.push(`data: ${transformed}`);
     return outLines.join("\n");
   }
   try {
@@ -99,19 +104,83 @@ export class PrefixHoldback {
   }
 }
 
+function blockData(block: string): string[] {
+  const lines = block.split(/\r?\n/);
+  const data: string[] = [];
+  for (const line of lines) {
+    if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+  }
+  return data;
+}
+
+function containsHoldbackString(node: unknown): boolean {
+  if (typeof node === "string") return false;
+  if (Array.isArray(node)) return node.some(containsHoldbackString);
+  if (node !== null && typeof node === "object") {
+    for (const [key, child] of Object.entries(node as Record<string, unknown>)) {
+      if (HOLDBACK_KEYS.has(key) && typeof child === "string") return true;
+      if (containsHoldbackString(child)) return true;
+    }
+  }
+  return false;
+}
+
+function isContentBlock(block: string): boolean {
+  const data = blockData(block).join("\n");
+  if (!data || data.trim() === "[DONE]") return false;
+  try {
+    return containsHoldbackString(JSON.parse(data));
+  } catch {
+    return false;
+  }
+}
+
+/** Append `tail` to the first `key` string in a rewritten block's JSON data. */
+function injectTail(block: string, key: string, tail: string): string | undefined {
+  const lines = block.split("\n");
+  const dataLines: string[] = [];
+  const outLines: string[] = [];
+  for (const line of lines) {
+    if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+    else outLines.push(line);
+  }
+  if (dataLines.length === 0) return undefined;
+  let injected = false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(dataLines.join("\n"));
+  } catch {
+    return undefined;
+  }
+  const walked = walkStrings(parsed, (value, valueKey) => {
+    if (!injected && valueKey === key) {
+      injected = true;
+      return value + tail;
+    }
+    return value;
+  });
+  if (!injected) return undefined;
+  outLines.push(`data: ${JSON.stringify(walked)}`);
+  return outLines.join("\n");
+}
+
 export class SSEStreamRewriter {
   private buffer = "";
   private readonly map: (value: string) => string;
-  private readonly holdback: PrefixHoldback | undefined;
+  private readonly patternsFn?: () => string[];
+  private readonly holdbacks = new Map<string, PrefixHoldback>();
+  // The most recent content-bearing block is held back one step so a flushed
+  // holdback tail can be merged into it instead of trailing the stream as a
+  // synthetic event after the terminal block.
+  private pendingContent: string | undefined;
+  private trailing: string[] = [];
 
   constructor(
     map: (value: string) => string,
     options?: { patterns?: () => string[] }
   ) {
     this.map = map;
-    this.holdback = options?.patterns
-      ? new PrefixHoldback(map, options.patterns)
-      : undefined;
+    this.patternsFn = options?.patterns;
   }
 
   push(chunk: string): string {
@@ -124,7 +193,7 @@ export class SSEStreamRewriter {
       const block = this.buffer.slice(0, match.index);
       this.buffer = this.buffer.slice(end);
       if (block.trim() !== "") {
-        output += `${this.rewriteBlock(block)}\n\n`;
+        output += this.acceptBlock(block);
       }
     }
     return output;
@@ -135,23 +204,60 @@ export class SSEStreamRewriter {
     const remaining = this.buffer;
     this.buffer = "";
     if (remaining.trim() !== "") {
-      output += `${this.rewriteBlock(remaining)}\n\n`;
+      output += this.acceptBlock(remaining);
     }
-    if (this.holdback) {
-      const tail = this.holdback.flush();
-      if (tail) {
-        // Emit residual held text as a trailing data event so the client
-        // still receives a complete remapping at stream end.
-        output += `data: ${JSON.stringify({ delta: tail })}\n\n`;
+    if (this.pendingContent !== undefined) {
+      let content = this.pendingContent;
+      for (const [key, holdback] of this.holdbacks) {
+        const tail = holdback.flush();
+        if (!tail) continue;
+        const injected = injectTail(content, key, tail);
+        if (injected !== undefined) content = injected;
       }
+      output += `${content}\n\n`;
+      for (const block of this.trailing) output += `${block}\n\n`;
+      this.pendingContent = undefined;
+      this.trailing = [];
+    } else {
+      for (const holdback of this.holdbacks.values()) holdback.flush();
     }
     return output;
   }
 
+  private acceptBlock(block: string): string {
+    const rewritten = this.rewriteBlock(block);
+    if (isContentBlock(block)) {
+      let output = "";
+      if (this.pendingContent !== undefined) {
+        output += `${this.pendingContent}\n\n`;
+        for (const trailingBlock of this.trailing) {
+          output += `${trailingBlock}\n\n`;
+        }
+        this.trailing = [];
+      }
+      this.pendingContent = rewritten;
+      return output;
+    }
+    if (this.pendingContent !== undefined) {
+      this.trailing.push(rewritten);
+      return "";
+    }
+    return `${rewritten}\n\n`;
+  }
+
+  private holdbackFor(key: string): PrefixHoldback {
+    let holdback = this.holdbacks.get(key);
+    if (!holdback) {
+      holdback = new PrefixHoldback(this.map, this.patternsFn!);
+      this.holdbacks.set(key, holdback);
+    }
+    return holdback;
+  }
+
   private rewriteBlock(block: string): string {
-    if (!this.holdback) return rewriteSSEBlock(block, this.map);
+    if (!this.patternsFn) return rewriteSSEBlock(block, this.map);
     return rewriteSSEBlock(block, (value, key) => {
-      if (key && HOLDBACK_KEYS.has(key)) return this.holdback!.push(value);
+      if (key && HOLDBACK_KEYS.has(key)) return this.holdbackFor(key).push(value);
       return this.map(value);
     });
   }

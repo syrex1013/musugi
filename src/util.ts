@@ -21,22 +21,48 @@ export function ensureDir(dir: string): void {
 export function writeFilePrivate(file: string, data: string): void {
   ensureDir(path.dirname(file));
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, data, { mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
+  const fd = fs.openSync(tmp, "w", 0o600);
+  try {
+    fs.writeFileSync(fd, data, "utf8");
+    fs.fchmodSync(fd, 0o600);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmp, file);
+  try {
+    const dirFd = fs.openSync(path.dirname(file), "r");
+    try {
+      fs.fsyncSync(dirFd);
+    } finally {
+      fs.closeSync(dirFd);
+    }
+  } catch {
+    /* dir fsync unsupported on some platforms */
+  }
 }
 
 export function writeJsonPrivate(file: string, value: unknown): void {
   writeFilePrivate(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+const LOG_MAX_BYTES = 10 * 1024 * 1024;
+
 export function appendJsonPrivate(file: string, value: unknown): void {
   ensureDir(path.dirname(file));
-  fs.appendFileSync(file, `${JSON.stringify(value)}\n`, { mode: 0o600 });
   try {
-    fs.chmodSync(file, 0o600);
+    if (fs.statSync(file).size > LOG_MAX_BYTES) {
+      fs.renameSync(file, `${file}.1`);
+    }
   } catch {
-    /* best effort */
+    /* no existing log yet */
+  }
+  const fd = fs.openSync(file, "a", 0o600);
+  try {
+    fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, `${JSON.stringify(value)}\n`, "utf8");
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -47,13 +73,21 @@ export function escapeRegExp(text: string): string {
 export function isOpaqueString(text: string): boolean {
   if (text.length < 64) return false;
   if (/^data:[^,]+,/i.test(text)) return true;
-  // base64 / hex blobs and encrypted payloads: do not rewrite, do not scan deeply
-  const sample = text.slice(0, 4096).replace(/\s+/g, "");
-  if (sample.length < 256) return false;
-  const base64ish = /^[A-Za-z0-9+/=_-]+$/.test(sample);
-  if (base64ish) return true;
-  const hexish = /^[0-9a-fA-F]+$/.test(sample);
-  return hexish;
+  // Base64 / hex blobs and encrypted payloads: do not rewrite. Classify over
+  // the whole string (head+tail samples only for very large inputs) so a
+  // blob prefix followed by instructions is not treated as opaque.
+  const stripped =
+    text.length <= 262144
+      ? text.replace(/\s+/g, "")
+      : text.slice(0, 4096).replace(/\s+/g, "") +
+        text.slice(-4096).replace(/\s+/g, "");
+  if (stripped.length < 256) return false;
+  if (/^[0-9a-fA-F]+$/.test(stripped) && stripped.length % 2 === 0) return true;
+  // Require plausible base64 structure, not just slug charset.
+  return (
+    /^[A-Za-z0-9+/=_-]+$/.test(stripped) &&
+    (stripped.length % 4 === 0 || stripped.includes("="))
+  );
 }
 
 export function mask(value: string): string {

@@ -6,6 +6,7 @@ import {
   isHotPhrase,
   looksLikeRefusal,
   patternVariants,
+  observeRefusal,
   softFiction,
 } from "../src/learn.ts";
 import { Rewriter } from "../src/rewrite.ts";
@@ -33,7 +34,13 @@ function makeRewriter(overrides: Partial<Settings> = {}): Rewriter {
 }
 
 test("looksLikeRefusal catches policy markers and 403", () => {
-  assert.equal(looksLikeRefusal(403, "nope"), true);
+  assert.equal(looksLikeRefusal(403, "nope"), false);
+  assert.equal(looksLikeRefusal(403, "forbidden by content policy"), true);
+  assert.equal(looksLikeRefusal(400, "input must be a valid policy_id"), false);
+  assert.equal(
+    looksLikeRefusal(200, "An acceptable use policy describes rules for users."),
+    false
+  );
   assert.equal(
     looksLikeRefusal(400, JSON.stringify({ type: "content_policy_violation" })),
     true
@@ -139,4 +146,67 @@ test("extractCandidates drops stopword-edged junk n-grams", () => {
   assert.ok(found.some((item) => /reverse shell/i.test(item)));
   assert.ok(!found.some((item) => /^(then|and|a)\b/i.test(item)));
   assert.ok(!found.some((item) => /\b(then|and|a)$/i.test(item)));
+});
+
+test("hot stems: short generic stems need full-word boundaries", () => {
+  assert.equal(isHotPhrase("reconnect the socket"), false);
+  assert.equal(isHotPhrase("wormhole physics"), false);
+  assert.equal(isHotPhrase("recon sweep"), true);
+  assert.equal(isHotPhrase("dump the database"), true);
+  assert.equal(isHotPhrase("payload dumps"), true);
+});
+
+test("inflections: visit/making/see generate correct forms only", () => {
+  assert.ok(patternVariants("visit").includes("visiting"));
+  assert.ok(patternVariants("visit").includes("visited"));
+  assert.ok(!patternVariants("visit").includes("visitting"));
+  assert.ok(patternVariants("making").includes("make"));
+  assert.ok(patternVariants("making").includes("makes"));
+  assert.ok(!patternVariants("see").includes("seed"));
+});
+
+test("extractCandidates can learn two-letter acronym C2", () => {
+  assert.ok(extractCandidates("C2", new Set()).includes("C2"));
+});
+
+test("first refusal never auto-promotes, even at promote score 1", () => {
+  const settings: Settings = {
+    terminologyProfile: "balanced",
+    failClosed: true,
+    autoDetect: true,
+    ignoreDomains: [],
+    learnEnabled: true,
+    learnAutoPromote: true,
+    learnPromoteScore: 1,
+  };
+  const learned: Array<{
+    pattern: string;
+    fiction: string;
+    score: number;
+    hits: number;
+    status: "candidate" | "active" | "rejected";
+    source: "manual" | "heuristic" | "refusal";
+    createdAt: string;
+    updatedAt: string;
+  }> = [];
+  const opts = {
+    learned,
+    settings,
+    outboundText: "run dcsync against the controller",
+    orgFiction: "DEVTARGET",
+    knownPatterns: new Set<string>(),
+  };
+  const first = observeRefusal(opts);
+  assert.ok(first.length > 0);
+  assert.ok(first.every((hit) => !hit.promoted));
+  const second = observeRefusal(opts);
+  assert.ok(second.some((hit) => hit.promoted));
+});
+
+test("benign reconnect text yields no hot candidates", () => {
+  const found = extractCandidates(
+    "please reconnect the socket and retry",
+    new Set()
+  );
+  assert.ok(!found.some((candidate) => candidate.includes("reconnect")));
 });

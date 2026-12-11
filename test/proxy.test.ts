@@ -43,6 +43,40 @@ function close(server: http.Server): Promise<void> {
   });
 }
 
+function rawRequest(
+  port: number,
+  path: string,
+  headers: Record<string, string> = {},
+  body = "{}"
+): Promise<{ status: number; text: string }> {
+  const { promise, resolve, reject } = Promise.withResolvers<{
+    status: number;
+    text: string;
+  }>();
+  const req = http.request(
+    {
+      host: "127.0.0.1",
+      port,
+      path,
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+    },
+    (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () =>
+        resolve({
+          status: res.statusCode ?? 0,
+          text: Buffer.concat(chunks).toString("utf8"),
+        })
+      );
+    }
+  );
+  req.on("error", reject);
+  req.end(body);
+  return promise;
+}
+
 test("proxy rewrites outbound and restores inbound", async () => {
   let captured: { input?: unknown } | undefined;
   const upstream = http.createServer((req, res) => {
@@ -342,6 +376,156 @@ test("proxy risk gate refuses locally with zero upstream calls", async () => {
     const data = (await response.json()) as { error?: { type?: string } };
     assert.equal(data.error?.type, "musugi_aup_riskgate");
     assert.equal(calls, 0);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("proxy rejects backslash host-escape targets with zero upstream calls", async () => {
+  let calls = 0;
+  const upstream = http.createServer((_req, res) => {
+    calls += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const upstreamPort = await listen(upstream);
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter: makeRewriter(),
+  });
+  try {
+    const escaped = await rawRequest(
+      proxy.port,
+      "/\\evil.example/collect",
+      {},
+      JSON.stringify({ input: "hello" })
+    );
+    assert.equal(escaped.status, 400);
+    const relative = await rawRequest(
+      proxy.port,
+      "//evil.example/collect",
+      {},
+      JSON.stringify({ input: "hello" })
+    );
+    assert.equal(relative.status, 400);
+    assert.equal(calls, 0);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("proxy caps decompressed request bodies (gzip bomb)", async () => {
+  let calls = 0;
+  const upstream = http.createServer((_req, res) => {
+    calls += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const upstreamPort = await listen(upstream);
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter: makeRewriter(),
+  });
+  try {
+    const bomb = gzipSync(Buffer.alloc(70 * 1024 * 1024));
+    const response = await fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+      },
+      body: bomb,
+    });
+    assert.equal(response.status, 413);
+    assert.equal(calls, 0);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("proxy preserves duplicate query params and drops proxy-authorization", async () => {
+  let capturedUrl = "";
+  let capturedAuth: string | string[] | undefined;
+  const upstream = http.createServer((req, res) => {
+    capturedUrl = req.url ?? "";
+    capturedAuth = req.headers["proxy-authorization"];
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const upstreamPort = await listen(upstream);
+  const rewriter = makeRewriter();
+  rewriter.addMapping("domain", "acme-corp.com");
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter,
+  });
+  try {
+    const response = await fetch(
+      `${proxy.url}/v1/x?a=acme-corp.com&a=acme-corp.com`,
+      { headers: { "proxy-authorization": "Basic secret" } }
+    );
+    assert.equal(response.status, 200);
+    assert.match(capturedUrl, /a=devtarget\.local&a=devtarget\.local/);
+    assert.equal(capturedAuth, undefined);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("proxy refuses a mapped domain in a header name", async () => {
+  let calls = 0;
+  const upstream = http.createServer((_req, res) => {
+    calls += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const upstreamPort = await listen(upstream);
+  const rewriter = makeRewriter();
+  rewriter.addMapping("domain", "acme-corp.com");
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter,
+  });
+  try {
+    const response = await rawRequest(
+      proxy.port,
+      "/v1/responses",
+      { "x-acme-corp.com": "1" },
+      JSON.stringify({ input: "hello" })
+    );
+    assert.equal(response.status, 400);
+    assert.equal(calls, 0);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("proxy restores fiction hosts in Location headers", async () => {
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(302, { location: "http://api.devtarget.local/next" });
+    res.end();
+  });
+  const upstreamPort = await listen(upstream);
+  const rewriter = makeRewriter();
+  rewriter.addMapping("domain", "api.acme-corp.com");
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter,
+  });
+  try {
+    const response = await fetch(`${proxy.url}/v1/x`, { redirect: "manual" });
+    assert.equal(response.status, 302);
+    assert.match(response.headers.get("location") ?? "", /api\.acme-corp\.com/);
   } finally {
     await proxy.close();
     await close(upstream);

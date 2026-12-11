@@ -86,6 +86,39 @@ function readVersion(): string {
   }
 }
 
+// Flags that never consume the following token as a value. Without this,
+// `init --force acme` ate "acme" as the flag value and recreated "default".
+const BOOLEAN_FLAG_OK: Record<string, true> = {
+  force: true,
+  json: true,
+  all: true,
+  yes: true,
+  y: true,
+  show: true,
+  write: true,
+  mitm: true,
+  debug: true,
+  purge: true,
+  "no-scope": true,
+  list: true,
+  cover: true,
+  "write-agents": true,
+  user: true,
+  activate: true,
+};
+
+const RUN_FLAG_OK: Record<string, true> = {
+  port: true,
+  upstream: true,
+  engagement: true,
+  e: true,
+  bind: true,
+  mitm: true,
+  debug: true,
+  host: true,
+  hosts: true,
+};
+
 function parseArgv(argv: string[]): Args {
   const flags = new Map<string, string[]>();
   const positional: string[] = [];
@@ -111,7 +144,11 @@ function parseArgv(argv: string[]): Args {
       }
       const key = arg.slice(2);
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("-")) {
+      if (
+        BOOLEAN_FLAG_OK[key] !== true &&
+        next !== undefined &&
+        !next.startsWith("-")
+      ) {
         add(key, next);
         i += 1;
       } else {
@@ -122,7 +159,7 @@ function parseArgv(argv: string[]): Args {
     if (arg.startsWith("-") && arg.length > 1 && arg !== "-") {
       const key = arg.slice(1);
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("-")) {
+      if (key === "e" && next !== undefined && !next.startsWith("-")) {
         add(key, next);
         i += 1;
       } else {
@@ -158,7 +195,12 @@ function flagList(args: Args, ...names: string[]): string[] {
 }
 
 function has(args: Args, ...names: string[]): boolean {
-  return names.some((name) => args.flags.has(name));
+  return names.some((name) => {
+    const list = args.flags.get(name);
+    if (!list || list.length === 0) return false;
+    const last = list[list.length - 1]!.toLowerCase();
+    return !["false", "0", "off", "no"].includes(last);
+  });
 }
 
 function intFlag(args: Args, name: string, fallback: number): number {
@@ -195,13 +237,18 @@ function debouncedSave(state: State): {
   flush: () => void;
 } {
   let timer: NodeJS.Timeout | undefined;
+  let failureLogged = false;
   const flush = (): void => {
     clearTimeout(timer);
     timer = undefined;
     try {
       saveState(state);
-    } catch {
-      /* persistence must not break the proxy */
+      failureLogged = false;
+    } catch (error) {
+      if (!failureLogged) {
+        failureLogged = true;
+        console.error(`musugi: failed to save state: ${String(error)}`);
+      }
     }
   };
   const onChange = (): void => {
@@ -283,7 +330,6 @@ function main(): void {
 
 function cmdInit(args: Args): void {
   const state = loadState();
-  selectEngagement(state, args);
   const name =
     flag(args, "name", "engagement", "e") ?? args.positional[0] ?? "default";
   const orgFiction = flag(args, "org-fiction") ?? "DEVTARGET";
@@ -385,9 +431,7 @@ function cmdAdd(args: Args): void {
   if (values.length === 0) throw new Error("add: missing value");
 
   const engagement = activeEngagement(state);
-  const rewriter = makeRewriter(state, () => {
-    /* saved once below */
-  });
+  const rewriter = makeRewriter(state, () => saveState(state));
 
   if (kind === "rule") {
     if (values.length < 2) {
@@ -427,7 +471,7 @@ function cmdScope(args: Args): void {
 
   if (sub === "add") {
     if (values.length === 0) throw new Error("usage: musugi scope add <domain...>");
-    const rewriter = makeRewriter(state);
+    const rewriter = makeRewriter(state, () => saveState(state));
     for (const domain of values) {
       rewriter.addMapping("domain", domain);
       addScope(engagement, domain);
@@ -901,6 +945,43 @@ function cmdImport(args: Args): void {
   ) {
     throw new Error("import file is not a musugi engagement");
   }
+  try {
+    newEngagement(engagement.name, engagement.orgFiction);
+  } catch (error) {
+    throw new Error(`import file is not a musugi engagement: ${String(error)}`);
+  }
+  const mappingsOk = engagement.mappings.every(
+    (mapping) =>
+      mapping !== null &&
+      typeof mapping === "object" &&
+      KIND_SET.has(mapping.kind) &&
+      typeof mapping.real === "string" &&
+      mapping.real.length > 0 &&
+      typeof mapping.fiction === "string" &&
+      mapping.fiction.length > 0
+  );
+  const scopeOk = engagement.scope.every((entry) => typeof entry === "string");
+  const learnedOk =
+    engagement.learned === undefined ||
+    (Array.isArray(engagement.learned) &&
+      engagement.learned.every(
+        (term) =>
+          term !== null &&
+          typeof term === "object" &&
+          typeof term.pattern === "string" &&
+          term.pattern.length > 0 &&
+          typeof term.fiction === "string" &&
+          term.fiction.length > 0
+      ));
+  if (!mappingsOk || !scopeOk || !learnedOk) {
+    throw new Error("import file has invalid mappings, scope, or learned entries");
+  }
+  engagement.learned ??= [];
+  engagement.aupStrikes ??= [];
+  engagement.aupCooldownUntil ??= 0;
+  if (typeof engagement.createdAt !== "string") {
+    engagement.createdAt = new Date().toISOString();
+  }
   if (state.engagements[engagement.name] && !has(args, "force")) {
     throw new Error(
       `engagement already exists: ${engagement.name} (use --force to replace)`
@@ -924,6 +1005,14 @@ function cmdReset(args: Args): void {
   }
   fs.rmSync(STATE_FILE, { force: true });
   if (has(args, "all")) {
+    const resolved = path.resolve(CONFIG_HOME);
+    if (
+      resolved === path.parse(resolved).root ||
+      resolved === os.homedir() ||
+      resolved.length < 8
+    ) {
+      throw new Error(`refusing to delete suspicious config home: ${resolved}`);
+    }
     fs.rmSync(CONFIG_HOME, { recursive: true, force: true });
     console.log(`removed ${CONFIG_HOME}`);
     return;
@@ -933,6 +1022,9 @@ function cmdReset(args: Args): void {
 
 function cmdSetup(args: Args): void {
   const port = intFlag(args, "port", DEFAULT_PORT);
+  if (port === 0) {
+    throw new Error("--port must be between 1 and 65535 for setup (0 is ephemeral)");
+  }
   const baseUrl = `http://127.0.0.1:${port}/v1`;
   const snippet = {
     endpoint_transport: {
@@ -996,6 +1088,18 @@ function patchMuseSettings(port: number): { file: string; backup: string } {
     }
   } else {
     settings = { schema_version: 1 };
+  }
+  if (
+    settings === null ||
+    typeof settings !== "object" ||
+    Array.isArray(settings)
+  ) {
+    throw new Error(`cannot patch ${file}: top-level JSON is not an object`);
+  }
+  if (Array.isArray(settings.endpoint_transport)) {
+    throw new Error(
+      `cannot patch ${file}: endpoint_transport is not an object; fix Muse settings manually`
+    );
   }
 
   const backup = `${file}.musugi-backup-${Date.now()}`;
@@ -1087,6 +1191,15 @@ function injectMuseConfig(args: string[], baseUrl: string): string[] {
 function cmdRun(args: Args): void {
   const port = intFlag(args, "port", DEFAULT_PORT);
   const upstream = flag(args, "upstream") ?? DEFAULT_UPSTREAM;
+  if (args.rest.length === 0) {
+    const unknown = [...args.flags.keys()].find((key) => RUN_FLAG_OK[key] !== true);
+    if (unknown !== undefined) {
+      throw new Error(
+        `musugi run: --${unknown} looks like a Muse flag and would be swallowed; ` +
+          `put Muse arguments after -- (musugi run -- ...)`
+      );
+    }
+  }
   let museArgs = args.rest.length > 0 ? [...args.rest] : [...args.positional];
   if (museArgs[0] === "muse") museArgs = museArgs.slice(1);
 
@@ -1126,10 +1239,18 @@ function cmdHook(args: Args): void {
     try {
       parsed = JSON.parse(raw) as Record<string, unknown>;
     } catch {
+      console.error("musugi hook: could not parse stdin as JSON; passing through");
       process.stdout.write("{}\n");
       return;
     }
-    const state = loadState();
+    let state;
+    try {
+      state = loadState();
+    } catch (error) {
+      console.error(`musugi hook: ${String(error)}; passing through`);
+      process.stdout.write("{}\n");
+      return;
+    }
     const rewriter = makeRewriter(state);
     const toolInput = parsed.tool_input;
     if (toolInput === undefined) {
@@ -1164,8 +1285,13 @@ function cmdHook(args: Args): void {
         throw new Error(`cannot parse ${file}: ${String(error)}`);
       }
     }
+    if (settings === null || typeof settings !== "object" || Array.isArray(settings)) {
+      throw new Error(`cannot parse ${file}: top-level JSON is not an object`);
+    }
     const hooks =
-      typeof settings.hooks === "object" && settings.hooks !== null
+      typeof settings.hooks === "object" &&
+      settings.hooks !== null &&
+      !Array.isArray(settings.hooks)
         ? (settings.hooks as Record<string, unknown>)
         : {};
     const pre =

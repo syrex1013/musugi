@@ -1,6 +1,6 @@
 {
   "name": "musugi",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local anonymizing proxy for AI coding agents used on authorized security engagements",
   "type": "module",
   "bin": {

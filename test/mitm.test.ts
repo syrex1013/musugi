@@ -8,7 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
 import test from "node:test";
-import { caCertPath } from "../src/certs.ts";
+import { caCertPath, ensureLeaf } from "../src/certs.ts";
+import { LEAF_DIR } from "../src/paths.ts";
 import { startProxy } from "../src/proxy.ts";
 import { Rewriter } from "../src/rewrite.ts";
 import { newEngagement } from "../src/store.ts";
@@ -173,4 +174,16 @@ test("mitm generates CA before listen and rewrites through CONNECT", async () =>
     await close(upstream);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("corrupt cached leaf is regenerated, not reused", () => {
+  const host = "cert-cache-test.example.com";
+  const first = ensureLeaf(host);
+  tls.createSecureContext({ key: first.key, cert: first.cert });
+  const keyFile = path.join(LEAF_DIR, `${host}.key`);
+  fs.writeFileSync(keyFile, "garbage-not-a-key");
+  const second = ensureLeaf(host);
+  assert.match(second.key, /PRIVATE KEY/);
+  assert.match(second.cert, /CERTIFICATE/);
+  tls.createSecureContext({ key: second.key, cert: second.cert });
 });

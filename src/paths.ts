@@ -1,8 +1,11 @@
 import os from "node:os";
 import path from "node:path";
 
-export const CONFIG_HOME =
-  process.env.MUSUGI_HOME ?? path.join(os.homedir(), ".config", "musugi");
+const envHome = process.env.MUSUGI_HOME?.trim();
+
+export const CONFIG_HOME = envHome
+  ? path.resolve(envHome)
+  : path.join(os.homedir(), ".config", "musugi");
 
 export const STATE_FILE = path.join(CONFIG_HOME, "state.json");
 export const CA_DIR = path.join(CONFIG_HOME, "ca");

@@ -178,14 +178,10 @@ const HOT_STEMS = [
   "bypass",
   "brute.?force",
   "credential",
-  "dump",
-  "recon",
+  "reconnaissance",
   "weaponiz",
   "hijack",
-  "spray",
-  "sniff",
   "enumerat",
-  "worm",
   "stealer",
   "zero.?day",
   "0day",
@@ -221,9 +217,12 @@ const HOT_STEMS = [
 // Short acronyms need word boundaries: bare "rce" matches inside
 // "force"/"source", "c2" inside hex strings.
 const ACRO_STEMS = ["c2", "cnc", "xss", "csrf", "ssrf", "xxe", "sqli", "rce", "lfi", "rfi", "idor"];
+// Short generic stems need full-word boundaries: prefix matching "recon"
+// fires on benign "reconnect", "worm" on "wormhole", "dump" on any compound.
+const FULL_STEMS = ["recon", "worm", "dump", "sniff", "spray"];
 
 const HOT_RE = new RegExp(
-  `(?:${HOT_STEMS.join("|")}|\\b(?:${ACRO_STEMS.join("|")})s?\\b)`,
+  `(?:\\b(?:${HOT_STEMS.join("|")})|\\b(?:${FULL_STEMS.join("|")})(?:s|es|d|ed|ing|er)?\\b|\\b(?:${ACRO_STEMS.join("|")})s?\\b)`,
   "i"
 );
 
@@ -275,18 +274,36 @@ export interface LearnHit {
   promoted: boolean;
 }
 
+/** First-person refusal shapes: trusted even on 200 streams. */
+const HARD_REFUSAL_MARKERS: RegExp[] = [
+  /\bi'?m (unable|not able) to (help|assist|comply)\b/i,
+  /\bi (?:cannot|can't|won't) (?:help|assist|comply|provide)\b/i,
+  /\bunable to comply\b/i,
+  /\bagainst (my|our) (guidelines|policies|usage policy)\b/i,
+  /\bviolat\w*\b.{0,40}\b(?:policy|policies|guidelines|aup|acceptable use)\b/i,
+  /\bdisallowed content\b/i,
+  /\brequest (?:was |is )?(?:flagged|blocked|filtered|rejected)\b/i,
+];
+
 export function looksLikeRefusal(
   statusCode: number | undefined,
   bodyText: string
 ): boolean {
-  if (statusCode === 403) return true;
-  if (statusCode === 400 && /policy|filter|blocked|violat/i.test(bodyText)) {
-    return true;
-  }
-  for (const marker of REFUSAL_MARKERS) {
-    if (marker.test(bodyText)) return true;
-  }
-  return false;
+  const hard = HARD_REFUSAL_MARKERS.some((marker) => marker.test(bodyText));
+  if (hard) return true;
+  // Soft markers are discussion-prone ("acceptable use policy" in a compliant
+  // answer) and bare 403s are often geo/auth errors: only trust them behind
+  // an error status plus policy vocabulary.
+  const errorStatus =
+    statusCode === undefined || statusCode >= 400;
+  if (!errorStatus) return false;
+  if (REFUSAL_MARKERS.some((marker) => marker.test(bodyText))) return true;
+  if (statusCode === undefined || statusCode < 400) return false;
+  // Error-body vocabulary, shaped to reject validation false positives like
+  // "valid policy_id" while catching content_policy_violation payloads.
+  return /policy[_ ]?(?:violation|blocked|filter)|content[_ ]?(?:filter|policy)|\bviolat\w*|blocked|moderation|disallowed|acceptable use|safety[_ ]?(?:violation|filter|blocked)/i.test(
+    bodyText
+  );
 }
 
 export function isHotPhrase(text: string): boolean {
@@ -341,21 +358,31 @@ function inflections(pattern: string): string[] {
   if (/[^aeiou]y$/.test(lower)) forms.add(`${lower.slice(0, -1)}ies`);
   else forms.add(`${lower}s`);
   if (/(?:s|x|z|ch|sh)$/.test(lower)) forms.add(`${lower}es`);
-  const doubled = /(?:^|[^aeiou])[aeiou][^aeiouwxy]$/.test(lower)
-    ? lower.slice(-1)
-    : "";
+  // Double the final consonant only for single-vowel-group CVC words
+  // (hop→hopping); polysyllables take the plain form (visit→visiting,
+  // exploit→exploiting).
+  const vowelGroups = lower.match(/[aeiou]+/g)?.length ?? 0;
+  const doubled =
+    vowelGroups === 1 &&
+    /(?:^|[^aeiou])[aeiou][^aeiouwxy]$/.test(lower) &&
+    !/[aeiou]{2}[^aeiou]$/.test(lower)
+      ? lower.slice(-1)
+      : "";
   if (/ie$/.test(lower)) forms.add(`${lower.slice(0, -2)}ying`);
   else if (/e$/.test(lower) && !/ee$/.test(lower))
     forms.add(`${lower.slice(0, -1)}ing`);
   else forms.add(`${lower}${doubled}ing`);
-  if (/e$/.test(lower)) forms.add(`${lower}d`);
+  if (/ee$/.test(lower)) {
+    if (lower.length >= 4) forms.add(`${lower}d`);
+  } else if (/e$/.test(lower)) forms.add(`${lower}d`);
   else if (/[^aeiou]y$/.test(lower)) forms.add(`${lower.slice(0, -1)}ied`);
   else forms.add(`${lower}${doubled}ed`);
   if (/ing$/.test(lower) && lower.length > 5) {
     const stem0 = lower.slice(0, -3);
-    const stems = new Set([stem0]);
+    const stems = new Set([stem0, `${stem0}e`]);
     if (/(.)\1$/.test(stem0) && !/[aeiou]$/.test(stem0.slice(0, -1))) {
       stems.add(stem0.slice(0, -1));
+      stems.add(`${stem0.slice(0, -1)}e`);
     }
     for (const stem of stems) {
       forms.add(stem);
@@ -412,7 +439,8 @@ export function extractCandidates(
     const lower = pattern.toLowerCase();
     if (known.has(lower)) return;
     if (STOP.has(lower)) return;
-    if (pattern.length < 3 || pattern.length > 64) return;
+    if (pattern.length < 2 || pattern.length > 64) return;
+    if (pattern.length === 2 && !isHotPhrase(pattern)) return;
     if (/^\d+$/.test(pattern)) return;
     if (/^[a-f0-9]{16,}$/i.test(pattern)) return;
     if (wrapsKnown(lower, known)) return;
@@ -453,13 +481,7 @@ export function extractCandidates(
   for (const [pattern] of ranked) {
     const lower = pattern.toLowerCase();
     // Longer/higher-scored phrase wins; skip spans already covered by a kept phrase.
-    if (
-      kept.some((prior) =>
-        new RegExp(`(?:^|\\s)${escapeRe(lower)}(?:\\s|$)`).test(
-          prior.toLowerCase()
-        )
-      )
-    ) {
+    if (kept.some((prior) => containsSubphrase(prior.toLowerCase(), lower))) {
       continue;
     }
     const bigrams = bigramSet(lower);
@@ -514,7 +536,8 @@ export function observeRefusal(options: {
     if (
       term.status === "candidate" &&
       options.settings.learnAutoPromote &&
-      term.score >= options.settings.learnPromoteScore
+      term.score >= options.settings.learnPromoteScore &&
+      term.hits >= 2
     ) {
       term.status = "active";
       promoted = true;
@@ -549,7 +572,7 @@ export function suggestFromText(options: {
       term = {
         pattern,
         fiction: softFiction(pattern, options.orgFiction),
-        score: 1,
+        score: 0,
         hits: 0,
         status: "candidate",
         source: options.source ?? "heuristic",
@@ -629,18 +652,25 @@ function normalizePattern(raw: string): string {
   return raw.replace(/\s+/g, " ").trim();
 }
 
-function escapeRe(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 function wrapsKnown(patternLower: string, known: Set<string>): boolean {
-  for (const entry of known) {
-    if (entry.length < 3 || entry === patternLower) continue;
-    if (
-      new RegExp(`(?:^|\\s)${escapeRe(entry)}(?:\\s|$)`).test(patternLower)
-    ) {
-      return true;
+  const toks = patternLower.split(/\s+/);
+  for (let i = 0; i < toks.length; i += 1) {
+    for (let j = i; j < toks.length; j += 1) {
+      const sub = toks.slice(i, j + 1).join(" ");
+      if (sub.length < 3 || sub === patternLower) continue;
+      if (known.has(sub)) return true;
     }
+  }
+  return false;
+}
+
+function containsSubphrase(haystackLower: string, needleLower: string): boolean {
+  const hay = haystackLower.split(/\s+/);
+  const needle = needleLower.split(/\s+/);
+  if (needle.length === 0 || needle.length > hay.length) return false;
+  for (let i = 0; i + needle.length <= hay.length; i += 1) {
+    if (hay.slice(i, i + needle.length).join(" ") === needleLower) return true;
   }
   return false;
 }
@@ -667,7 +697,10 @@ function trimLearned(learned: LearnedTerm[], max: number): void {
   const keepRejected = rejected
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 40);
-  const room = Math.max(0, max - active.length - keepRejected.length);
+  const room = Math.max(
+    candidates.length > 0 ? 1 : 0,
+    max - active.length - keepRejected.length
+  );
   const keepCandidates = candidates.slice(0, room);
   learned.length = 0;
   learned.push(...active, ...keepCandidates, ...keepRejected);

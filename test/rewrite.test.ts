@@ -314,3 +314,104 @@ test("post-strike gate blocks beacon residue after first refusal", () => {
     RiskGateError
   );
 });
+
+test("unicode-escaped domain in JSON is detected after decoding", () => {
+  const rewriter = makeRewriter();
+  const body = Buffer.from(
+    String.raw`{"content":"visit evil\u002ecom now"}`,
+    "utf8"
+  );
+  const result = rewriter.rewriteRequestBody(body, "application/json");
+  assert.doesNotMatch(result.body.toString("utf8"), /evil\.com/);
+  assert.ok(result.added.length > 0);
+});
+
+test("multipart text gets detection and risk gate", () => {
+  const clean = makeRewriter().rewriteRequestBody(
+    Buffer.from("notes=hello there", "utf8"),
+    "multipart/form-data"
+  );
+  assert.ok(clean.body.toString("utf8").includes("hello there"));
+  // Detected in the text surface, then blocked: binary bytes forward verbatim.
+  assert.throws(
+    () =>
+      makeRewriter().rewriteRequestBody(
+        Buffer.from("notes=evilcorp.com hello", "utf8"),
+        "multipart/form-data"
+      ),
+    LeakError
+  );
+  assert.throws(
+    () =>
+      makeRewriter().rewriteRequestBody(
+        Buffer.from("notes=run mimikatz dump lsass credentials", "utf8"),
+        "multipart/form-data"
+      ),
+    RiskGateError
+  );
+});
+
+test("object keys are rewritten outbound", () => {
+  const rewriter = makeRewriter();
+  const result = rewriter.rewriteRequestBody(
+    Buffer.from(JSON.stringify({ reverse_shell: "run it", content: "hi" }), "utf8"),
+    "application/json"
+  );
+  const parsed = JSON.parse(result.body.toString("utf8")) as Record<string, unknown>;
+  assert.ok(!("reverse_shell" in parsed));
+});
+
+test("hot term in a protocol field is blocked locally", () => {
+  const rewriter = makeRewriter();
+  assert.throws(
+    () =>
+      rewriter.rewriteRequestBody(
+        Buffer.from(
+          JSON.stringify({ name: "run_mimikatz", content: "hi" }),
+          "utf8"
+        ),
+        "application/json"
+      ),
+    RiskGateError
+  );
+});
+
+test("Turkish dotted capital does not corrupt offsets", () => {
+  const rewriter = makeRewriter();
+  rewriter.addMapping("org", "Acme");
+  assert.equal(rewriter.outboundText("İstanbul Acme"), "İstanbul DEVTARGET");
+});
+
+test("NBSP-separated multi-word term rewrites", () => {
+  const rewriter = makeRewriter();
+  assert.doesNotMatch(rewriter.outboundText("reverse shell here"), /reverse/);
+});
+
+test("reverse restore respects word boundaries", () => {
+  const rewriter = makeRewriter();
+  rewriter.addMapping("ip", "10.20.30.40");
+  assert.equal(rewriter.inboundText("code 127.0.0.2 end"), "code 10.20.30.40 end");
+  assert.equal(rewriter.inboundText("code 127.0.0.20 end"), "code 127.0.0.20 end");
+});
+
+test("big integers and duplicate keys survive body rewrite", () => {
+  const rewriter = makeRewriter();
+  const body = Buffer.from(
+    '{"n":12345678901234567890,"n":2,"content":"hi"}',
+    "utf8"
+  );
+  const out = rewriter.rewriteRequestBody(body, "application/json").body.toString("utf8");
+  assert.ok(out.includes("12345678901234567890"));
+  assert.match(out, /"n":12345678901234567890,"n":2/);
+});
+
+test("rewrites do not extend an active cooldown", () => {
+  const rewriter = makeRewriter({ learnEnabled: false });
+  rewriter.observeProviderRefusal("x", "y");
+  rewriter.observeProviderRefusal("x", "y");
+  rewriter.observeProviderRefusal("x", "y");
+  const until = rewriter.engagement.aupCooldownUntil;
+  assert.ok(until && until > Date.now());
+  rewriter.observeProviderRefusal("x", "y");
+  assert.equal(rewriter.engagement.aupCooldownUntil, until);
+});

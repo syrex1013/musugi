@@ -4,6 +4,7 @@ import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { Transform } from "node:stream";
 import type { Duplex, Readable } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
@@ -25,6 +26,7 @@ const DROP_REQUEST_HEADERS = new Set([
   "connection",
   "transfer-encoding",
   "proxy-connection",
+  "proxy-authorization",
   "expect",
 ]);
 
@@ -78,7 +80,7 @@ async function startReverseProxy(options: ProxyOptions): Promise<RunningProxy> {
 
 async function startMitmProxy(options: ProxyOptions): Promise<RunningProxy> {
   const intercept = new Set(
-    (options.interceptHosts ?? ["api.meta.ai"]).map((host) => host.toLowerCase())
+    (options.interceptHosts ?? ["api.meta.ai"]).map((host) => host.toLowerCase().replace(/\.$/, ""))
   );
   // Generate CA before accepting connections so caPath is ready and first
   // CONNECT does not race cert creation after listen.
@@ -87,7 +89,7 @@ async function startMitmProxy(options: ProxyOptions): Promise<RunningProxy> {
   const internal = http.createServer((req, res) => {
     const pinned = mitmTargets.get(req.socket);
     const hostHeader = String(req.headers.host ?? "");
-    const hostOnly = (hostHeader.split(":")[0] ?? "").toLowerCase();
+    const hostOnly = (hostHeader.split(":")[0] ?? "").toLowerCase().replace(/\.$/, "");
     if (pinned && hostOnly && hostOnly !== pinned.host.toLowerCase()) {
       res.writeHead(400, { "content-type": "application/json" });
       res.end(
@@ -111,6 +113,7 @@ async function startMitmProxy(options: ProxyOptions): Promise<RunningProxy> {
     });
   });
 
+  const tlsSockets = new Set<tls.TLSSocket>();
   const server = http.createServer();
   server.on("connect", (req, clientSocket, head) => {
     const parsed = parseConnectTarget(req.url ?? "");
@@ -140,13 +143,26 @@ async function startMitmProxy(options: ProxyOptions): Promise<RunningProxy> {
       return;
     }
 
-    const tlsSocket = new tls.TLSSocket(clientSocket as net.Socket, {
-      isServer: true,
-      secureContext: tls.createSecureContext({ key: leaf.key, cert: leaf.cert }),
-      ALPNProtocols: ["http/1.1"],
-    });
+    let tlsSocket: tls.TLSSocket;
+    try {
+      tlsSocket = new tls.TLSSocket(clientSocket as net.Socket, {
+        isServer: true,
+        secureContext: tls.createSecureContext({ key: leaf.key, cert: leaf.cert }),
+        ALPNProtocols: ["http/1.1"],
+      });
+    } catch (error) {
+      logProxy({
+        event: "mitm_cert_failed",
+        host,
+        error: String(error),
+      });
+      clientSocket.destroy();
+      return;
+    }
     mitmTargets.set(tlsSocket, { host, port });
+    tlsSockets.add(tlsSocket);
     tlsSocket.on("error", () => clientSocket.destroy());
+    tlsSocket.on("close", () => tlsSockets.delete(tlsSocket));
     clientSocket.on("error", () => tlsSocket.destroy());
     internal.emit("connection", tlsSocket);
   });
@@ -157,6 +173,7 @@ async function startMitmProxy(options: ProxyOptions): Promise<RunningProxy> {
     url: `http://127.0.0.1:${port}`,
     caPath,
     close: async () => {
+      for (const socket of tlsSockets) socket.destroy();
       await closeServer(server);
     },
   };
@@ -199,9 +216,13 @@ async function handleRequest(
   const reqEncoding = String(req.headers["content-encoding"] ?? "").toLowerCase();
   if (reqEncoding && reqEncoding !== "identity") {
     try {
-      rawBody = decompressBuffer(rawBody, reqEncoding);
+      rawBody = decompressBuffer(rawBody, reqEncoding, MAX_BODY);
     } catch (error) {
-      fail(res, 400, "unsupported request content-encoding", error);
+      if (error instanceof RangeError || /too large|out of range/i.test(String(error))) {
+        fail(res, 413, "request body too large after decompression", error);
+      } else {
+        fail(res, 400, "unsupported request content-encoding", error);
+      }
       return;
     }
   }
@@ -321,6 +342,27 @@ async function handleRequest(
       );
       return;
     }
+    if (error instanceof RiskGateError) {
+      logProxy({
+        event: "riskgate_refused",
+        method: req.method,
+        path: pathOnly,
+        patterns: error.patterns,
+        channel: "headers_or_query",
+      });
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            message:
+              "musugi refused this request: residual policy-triggering content survived rewriting; rephrase without hotspot terms",
+            type: "musugi_aup_riskgate",
+            patterns: error.patterns,
+          },
+        })
+      );
+      return;
+    }
     fail(res, 500, "rewrite failure", error);
     return;
   }
@@ -356,21 +398,37 @@ async function handleRequest(
         }
         outputHeaders[key] = value;
       }
+      // Fiction hosts in redirect/link targets must be restored for the client.
+      for (const hopHeader of ["location", "link"]) {
+        const hopValue = outputHeaders[hopHeader];
+        if (typeof hopValue === "string") {
+          outputHeaders[hopHeader] = options.rewriter.inboundText(hopValue);
+        } else if (Array.isArray(hopValue)) {
+          outputHeaders[hopHeader] = hopValue.map((item) =>
+            options.rewriter.inboundText(item)
+          );
+        }
+      }
+      if (!["", "identity", "gzip", "deflate", "br"].includes(encoding)) {
+        fail(
+          res,
+          502,
+          "upstream decompress failure",
+          new Error(`unsupported content-encoding: ${encoding}`)
+        );
+        upstreamRes.destroy();
+        return;
+      }
 
       if (responseType.toLowerCase().includes("text/event-stream")) {
-        res.writeHead(upstreamRes.statusCode ?? 502, outputHeaders);
         let source: Readable;
         try {
           source = decompressStream(upstreamRes, encoding);
         } catch (error) {
-          res.destroy();
-          logProxy({
-            event: "decompress_error",
-            path: pathOnly,
-            error: String(error),
-          });
+          fail(res, 502, "upstream decompress failure", error);
           return;
         }
+        res.writeHead(upstreamRes.statusCode ?? 502, outputHeaders);
         const decoder = new StringDecoder("utf8");
         const sse = new SSEStreamRewriter(
           (value) => options.rewriter.inboundText(value),
@@ -379,48 +437,46 @@ async function handleRequest(
         let outputBytes = 0;
         const probeParts: string[] = [];
         let probeChars = 0;
-
-        source.on("data", (chunk: Buffer) => {
-          const text = decoder.write(chunk);
+        let probeTail = "";
+        const pushProbe = (text: string): void => {
           if (probeChars < 524288) {
             const room = 524288 - probeChars;
             probeParts.push(text.slice(0, room));
             probeChars += Math.min(text.length, room);
+          } else if (text) {
+            probeTail = (probeTail + text).slice(-65536);
           }
-          const out = sse.push(text);
-          if (out) {
-            outputBytes += Buffer.byteLength(out);
-            res.write(out);
-          }
+        };
+        let finished = false;
+        const writeOut = (out: string): void => {
+          if (!out) return;
+          outputBytes += Buffer.byteLength(out);
+          if (!res.write(out)) source.pause();
+        };
+        res.once("drain", () => {
+          if (!finished) source.resume();
         });
-        source.on("end", () => {
-          const tail = decoder.end();
-          if (tail && probeChars < 524288) {
-            const room = 524288 - probeChars;
-            probeParts.push(tail.slice(0, room));
-            probeChars += Math.min(tail.length, room);
+        const finish = (error?: Error): void => {
+          if (finished) return;
+          finished = true;
+          if (error) {
+            source.destroy();
+            res.destroy();
+          } else {
+            const tail = decoder.end();
+            pushProbe(tail);
+            if (tail) writeOut(sse.push(tail));
+            writeOut(sse.flush());
+            res.end();
           }
-          if (tail) {
-            const out = sse.push(tail);
-            if (out) {
-              outputBytes += Buffer.byteLength(out);
-              res.write(out);
-            }
-          }
-          const flush = sse.flush();
-          if (flush) {
-            outputBytes += Buffer.byteLength(flush);
-            res.write(flush);
-          }
-          res.end();
           maybeLearn(
             options.rewriter,
             upstreamRes.statusCode,
             rewrittenBody,
-            probeParts.join("")
+            probeParts.join("") + probeTail
           );
           logProxy({
-            event: "request",
+            event: error ? "stream_error" : "request",
             method: req.method,
             path: pathOnly,
             status: upstreamRes.statusCode,
@@ -428,41 +484,86 @@ async function handleRequest(
             resBytes: outputBytes,
             added,
             stream: true,
+            ...(error ? { error: String(error) } : {}),
             ms: Date.now() - started,
           });
+        };
+        source.on("data", (chunk: Buffer) => {
+          const text = decoder.write(chunk);
+          pushProbe(text);
+          writeOut(sse.push(text));
         });
-        source.on("error", (error) => {
-          res.destroy();
-          logProxy({
-            event: "stream_error",
-            method: req.method,
-            path: pathOnly,
-            error: String(error),
-          });
-        });
+        source.on("end", () => finish());
+        source.on("error", (error) => finish(error));
+        upstreamRes.on("error", (error) => finish(error));
         return;
       }
 
       const responseChunks: Buffer[] = [];
-      upstreamRes.on("data", (chunk: Buffer) => responseChunks.push(chunk));
+      let received = 0;
+      let resFailed = false;
+      upstreamRes.on("data", (chunk: Buffer) => {
+        received += chunk.length;
+        if (received > MAX_BODY) {
+          resFailed = true;
+          upstreamRes.destroy();
+          fail(
+            res,
+            502,
+            "upstream response too large",
+            new Error("upstream response exceeds size limit")
+          );
+          return;
+        }
+        responseChunks.push(chunk);
+      });
+      upstreamRes.on("error", (error) => {
+        if (resFailed || res.writableEnded) return;
+        resFailed = true;
+        res.destroy();
+        logProxy({
+          event: "stream_error",
+          method: req.method,
+          path: pathOnly,
+          error: String(error),
+        });
+      });
       upstreamRes.on("end", () => {
+        if (resFailed) return;
         let body: Buffer = Buffer.concat(responseChunks);
         try {
-          body = decompressBuffer(body, encoding);
+          body = decompressBuffer(body, encoding, MAX_BODY);
         } catch (error) {
-          fail(res, 502, "upstream decompress failure", error);
+          const tooLarge =
+            error instanceof RangeError || /too large|out of range/i.test(String(error));
+          fail(
+            res,
+            502,
+            tooLarge
+              ? "upstream response too large after decompression"
+              : "upstream decompress failure",
+            error
+          );
           return;
         }
         let output: Buffer;
         try {
           output = options.rewriter.rewriteResponseBody(body, responseType);
         } catch (error) {
-          output = body;
+          // Fail closed: never forward an unrewritten upstream body.
           logProxy({
             event: "response_rewrite_error",
             path: pathOnly,
             error: String(error),
           });
+          maybeLearn(
+            options.rewriter,
+            upstreamRes.statusCode,
+            rewrittenBody,
+            body.toString("utf8")
+          );
+          fail(res, 502, "upstream response rewrite failure", error);
+          return;
         }
         maybeLearn(
           options.rewriter,
@@ -528,17 +629,17 @@ function rewriteHeaders(
 function rewriteTargetQuery(target: URL, rewriter: Rewriter): URL {
   if (!target.search) return target;
   const params = new URLSearchParams(target.search);
+  const rebuilt = new URLSearchParams();
   let changed = false;
-  for (const [key, value] of [...params.entries()]) {
-    const next = rewriter.rewriteOutboundValue(value);
-    if (next !== value) {
-      params.set(key, next);
-      changed = true;
-    }
+  for (const [key, value] of params.entries()) {
+    const nextKey = rewriter.rewriteOutboundValue(key);
+    const nextValue = rewriter.rewriteOutboundValue(value);
+    if (nextKey !== key || nextValue !== value) changed = true;
+    rebuilt.append(nextKey, nextValue);
   }
   if (!changed) return target;
   const next = new URL(target.href);
-  next.search = params.toString();
+  next.search = rebuilt.toString();
   return next;
 }
 
@@ -548,7 +649,8 @@ function scanSideChannels(
   rewriter: Rewriter
 ): void {
   const parts: string[] = [`${target.pathname}${target.search}`];
-  for (const value of Object.values(headers)) {
+  for (const [name, value] of Object.entries(headers)) {
+    parts.push(name);
     if (typeof value === "string") parts.push(value);
     else if (Array.isArray(value)) parts.push(...value);
   }
@@ -586,19 +688,28 @@ function maybeLearn(
 
 function resolveTarget(base: string, rawUrl: string): URL {
   if (rawUrl === "*") return new URL("/", base);
-  // Protocol-relative URLs inherit the base scheme and escape the upstream host.
-  if (rawUrl.startsWith("//")) {
-    throw new Error("protocol-relative upstream URLs are not allowed");
+  const baseUrl = new URL(base);
+  // Backslash forms (/\host, \\host, \/host) resolve off-host in WHATWG URL
+  // parsing; reject them outright, then assert the resolved host as the
+  // backstop for every form.
+  const firstSegment = rawUrl.split(/[/?#]/)[0] ?? "";
+  if (firstSegment.includes("\\")) {
+    throw new Error("backslash upstream URLs are not allowed");
   }
+  let resolved: URL;
   if (/^https?:\/\//i.test(rawUrl)) {
     const absolute = new URL(rawUrl);
-    const baseUrl = new URL(base);
     if (absolute.host !== baseUrl.host) {
       throw new Error("absolute-form request host does not match the upstream");
     }
-    return new URL(`${absolute.pathname}${absolute.search}`, base);
+    resolved = new URL(`${absolute.pathname}${absolute.search}`, base);
+  } else {
+    resolved = new URL(rawUrl, base);
   }
-  return new URL(rawUrl, base);
+  if (resolved.host !== baseUrl.host) {
+    throw new Error("upstream URL escapes the configured upstream host");
+  }
+  return resolved;
 }
 
 function parseConnectTarget(
@@ -606,7 +717,7 @@ function parseConnectTarget(
 ): { host: string; port: number } | undefined {
   try {
     const url = new URL(`https://${value}`);
-    const host = url.hostname.replace(/^\[|\]$/g, "");
+    const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
     if (!host) return undefined;
     return { host, port: Number(url.port || 443) };
   } catch {
@@ -621,13 +732,17 @@ function tunnel(
   port: number
 ): void {
   const upstream = net.connect(port, host, () => {
+    upstream.setTimeout(0);
     clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
     if (head.length > 0) upstream.write(head);
-    upstream.pipe(clientSocket);
-    clientSocket.pipe(upstream);
+    upstream.pipe(clientSocket, { end: false });
+    clientSocket.pipe(upstream, { end: false });
   });
+  upstream.setTimeout(30_000, () => upstream.destroy(new Error("connect timeout")));
   upstream.on("error", () => clientSocket.destroy());
+  upstream.on("end", () => clientSocket.end());
   clientSocket.on("error", () => upstream.destroy());
+  clientSocket.on("end", () => upstream.end());
 }
 
 function decompressStream(source: Readable, encoding: string): Readable {
@@ -635,7 +750,7 @@ function decompressStream(source: Readable, encoding: string): Readable {
     case "gzip":
       return source.pipe(zlib.createGunzip());
     case "deflate":
-      return source.pipe(zlib.createInflate());
+      return source.pipe(inflatePeekTransform());
     case "br":
       return source.pipe(zlib.createBrotliDecompress());
     case "":
@@ -646,14 +761,63 @@ function decompressStream(source: Readable, encoding: string): Readable {
   }
 }
 
-function decompressBuffer(body: Buffer, encoding: string): Buffer {
+/** "deflate" is ambiguous: zlib-wrapped or raw. Peek the 2-byte header. */
+function inflatePeekTransform(): Transform {
+  let inner: zlib.Inflate | zlib.InflateRaw | undefined;
+  let buffered = Buffer.alloc(0);
+  const peek = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      if (!inner) {
+        buffered = Buffer.concat([buffered, chunk]);
+        if (buffered.length < 2) {
+          callback();
+          return;
+        }
+        const cmf = buffered[0]!;
+        const flg = buffered[1]!;
+        const isRaw = (cmf & 0x0f) !== 8 || (((cmf << 8) + flg) % 31) !== 0;
+        inner = isRaw ? zlib.createInflateRaw() : zlib.createInflate();
+        inner.on("data", (data: Buffer) => peek.push(data));
+        inner.on("error", (error) => callback(error));
+        inner.on("end", () => callback());
+        const pending = buffered;
+        buffered = Buffer.alloc(0);
+        inner.write(pending, callback);
+        return;
+      }
+      inner.write(chunk, callback);
+    },
+    flush(callback) {
+      if (inner) {
+        inner.end(callback);
+      } else if (buffered.length > 0) {
+        callback(new Error("truncated deflate stream"));
+      } else {
+        callback();
+      }
+    },
+  });
+  return peek;
+}
+
+function decompressBuffer(
+  body: Buffer,
+  encoding: string,
+  maxOutputLength: number = MAX_BODY
+): Buffer {
+  const options = { maxOutputLength };
   switch (encoding) {
     case "gzip":
-      return zlib.gunzipSync(body);
+      return zlib.gunzipSync(body, options);
     case "deflate":
-      return zlib.inflateSync(body);
+      try {
+        return zlib.inflateSync(body, options);
+      } catch (error) {
+        if (error instanceof RangeError) throw error;
+        return zlib.inflateRawSync(body, options);
+      }
     case "br":
-      return zlib.brotliDecompressSync(body);
+      return zlib.brotliDecompressSync(body, options);
     case "":
     case "identity":
       return body;

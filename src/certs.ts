@@ -28,6 +28,44 @@ function openssl(args: string[]): void {
   }
 }
 
+function opensslOut(args: string[]): string {
+  return execFileSync("openssl", args, { stdio: "pipe" }).toString("utf8");
+}
+
+function pairMatches(keyPath: string, certPath: string): boolean {
+  try {
+    const fromCert = opensslOut(["x509", "-pubkey", "-noout", "-in", certPath]).trim();
+    const fromKey = opensslOut(["pkey", "-pubout", "-in", keyPath]).trim();
+    return fromCert.length > 0 && fromCert === fromKey;
+  } catch {
+    return false;
+  }
+}
+
+function certUnexpired(certPath: string): boolean {
+  try {
+    opensslOut(["x509", "-checkend", "0", "-noout", "-in", certPath]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function leafUsable(host: string, keyPath: string, certPath: string): boolean {
+  if (!pairMatches(keyPath, certPath)) return false;
+  if (!certUnexpired(certPath)) return false;
+  try {
+    const verified = opensslOut(["verify", "-CAfile", CA_CERT, certPath]);
+    if (!verified.trim().endsWith(": OK")) return false;
+    const san = opensslOut(["x509", "-ext", "subjectAltName", "-noout", "-in", certPath]);
+    const isIp = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":");
+    const wanted = `${isIp ? "IP" : "DNS"}:${host.toLowerCase()}`;
+    return san.toLowerCase().includes(wanted);
+  } catch {
+    return false;
+  }
+}
+
 export function caCertPath(): string {
   ensureCA();
   return CA_CERT;
@@ -35,7 +73,17 @@ export function caCertPath(): string {
 
 export function ensureCA(): CAFiles {
   ensureDir(CA_DIR);
-  if (fs.existsSync(CA_KEY) && fs.existsSync(CA_CERT)) {
+  if (
+    fs.existsSync(CA_KEY) &&
+    fs.existsSync(CA_CERT) &&
+    pairMatches(CA_KEY, CA_CERT) &&
+    certUnexpired(CA_CERT)
+  ) {
+    try {
+      fs.chmodSync(CA_KEY, 0o600);
+    } catch {
+      /* best effort */
+    }
     return { keyPath: CA_KEY, certPath: CA_CERT };
   }
   for (const file of [CA_KEY, CA_CERT, CA_SERIAL]) {
@@ -72,10 +120,17 @@ export function ensureLeaf(host: string): KeyPair {
   const keyPath = path.join(LEAF_DIR, `${safe}.key`);
   const certPath = path.join(LEAF_DIR, `${safe}.pem`);
   if (fs.existsSync(keyPath) && fs.existsSync(certPath)) {
-    return {
-      key: fs.readFileSync(keyPath, "utf8"),
-      cert: fs.readFileSync(certPath, "utf8"),
-    };
+    try {
+      fs.chmodSync(keyPath, 0o600);
+    } catch {
+      /* best effort */
+    }
+    if (leafUsable(host, keyPath, certPath)) {
+      return {
+        key: fs.readFileSync(keyPath, "utf8"),
+        cert: fs.readFileSync(certPath, "utf8"),
+      };
+    }
   }
 
   const csrPath = path.join(LEAF_DIR, `${safe}.csr`);

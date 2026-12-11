@@ -2,7 +2,7 @@ import path from "node:path";
 import { AhoCorasick, applyMatches, mergeMatches } from "./aho.ts";
 import type { Entry, Match } from "./aho.ts";
 import { detectEntities, registrableDomain } from "./detect.ts";
-import { walkStrings } from "./jsonwalk.ts";
+import { collectSkippedStrings, rewriteJsonText, walkStrings } from "./jsonwalk.ts";
 import { LOG_DIR } from "./paths.ts";
 import { rewriteSSEBuffer } from "./sse.ts";
 import {
@@ -28,7 +28,7 @@ import type {
   Mapping,
   Settings,
 } from "./types.ts";
-import { appendJsonPrivate, mask, nowIso } from "./util.ts";
+import { appendJsonPrivate, isOpaqueString, mask, nowIso } from "./util.ts";
 
 const COMMON_LABELS = new Set([
   "www",
@@ -301,7 +301,7 @@ export class Rewriter {
     this.refusalStrikes.push(now);
     const tripped =
       this.refusalStrikes.length >= STRIKE_LIMIT && this.cooldownEndsAt <= now;
-    if (this.refusalStrikes.length >= STRIKE_LIMIT) {
+    if (tripped) {
       this.cooldownEndsAt = now + COOLDOWN_MS;
     }
     this.engagement.aupStrikes = [...this.refusalStrikes];
@@ -436,7 +436,7 @@ export class Rewriter {
     this.ensureAutomata();
     const matches = mergeMatches(
       this.scanCS.find(text),
-      this.scanCI.find(text.toLowerCase())
+      this.findCI(this.scanCI, text)
     );
     const leaks: Leak[] = [];
     const seen = new Set<string>();
@@ -458,28 +458,49 @@ export class Rewriter {
     const cooldownMs = this.cooldownRemainingMs();
     if (cooldownMs > 0) throw new CooldownError(cooldownMs);
     const before = this.engagement.mappings.length;
+    const raw = body.toString("utf8");
     if (isBinaryBody(body, contentType)) {
-      const raw = body.toString("utf8");
+      // Multipart/binary payloads still get detection + gate on their text
+      // surface; only the bytes are forwarded untouched.
+      if (this.settings.autoDetect) this.detectAndMap(raw);
       const leaks = this.scanForLeaks(raw);
       if (leaks.length > 0) {
         this.logLeaks(leaks);
         throw new LeakError(leaks);
       }
-      return { body, added: [] };
+      this.enforceRiskGate(raw);
+      return { body, added: this.engagement.mappings.slice(before) };
     }
 
-    const raw = body.toString("utf8");
-    if (this.settings.autoDetect) this.detectAndMap(raw);
-
-    let output: string;
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      const walked = walkStrings(parsed, (value) =>
-        this.scrubResidualHot(this.outboundText(value, false))
-      );
-      output = JSON.stringify(walked);
-    } catch {
-      output = this.scrubResidualHot(this.outboundText(raw, false));
+    // Detect per decoded string: detection on raw JSON text misses
+    // unicode-escaped entities (evil\u002ecom) that decode to plaintext.
+    let output = rewriteJsonText(
+      raw,
+      (value) => this.scrubResidualHot(this.outboundText(value, true)),
+      {
+        keyMap: (key) => this.scrubResidualHot(this.outboundText(key, true)),
+        onSkippedString: (value) => this.assertSkippedStringsClean([value]),
+      }
+    );
+    if (output === null) {
+      let parsed: unknown;
+      let parsedOk = true;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsedOk = false;
+      }
+      if (parsedOk) {
+        this.assertSkippedStringsClean(collectSkippedStrings(parsed));
+        output = JSON.stringify(
+          walkStrings(parsed, (value) =>
+            this.scrubResidualHot(this.outboundText(value, true))
+          )
+        );
+      } else {
+        if (this.settings.autoDetect) this.detectAndMap(raw);
+        output = this.scrubResidualHot(this.outboundText(raw, false));
+      }
     }
 
     const leaks = this.scanForLeaks(output);
@@ -493,6 +514,27 @@ export class Rewriter {
       body: Buffer.from(output, "utf8"),
       added: this.engagement.mappings.slice(before),
     };
+  }
+
+  /**
+   * Protocol fields (SKIP_KEYS) are forwarded verbatim, so they cannot be
+   * rewritten — but a hot term hiding there (e.g. a tool named
+   * "run_mimikatz") is blocked locally instead of reaching the provider.
+   */
+  private assertSkippedStringsClean(values: string[]): void {
+    if (!this.settings.failClosed) return;
+    for (const value of values) {
+      if (isOpaqueString(value)) continue;
+      if (this.scrubResidualHot(value) !== value) {
+        appendJsonPrivate(path.join(LOG_DIR, "learn.jsonl"), {
+          at: nowIso(),
+          event: "aup_riskgate",
+          patterns: ["skipped-hot-term"],
+          afterStrike: this.refusalStrikes.length > 0,
+        });
+        throw new RiskGateError(["skipped-hot-term"]);
+      }
+    }
   }
 
   /**
@@ -581,6 +623,8 @@ export class Rewriter {
         "utf8"
       );
     }
+    const transformed = rewriteJsonText(raw, (value) => this.inboundText(value));
+    if (transformed !== null) return Buffer.from(transformed, "utf8");
     try {
       const parsed: unknown = JSON.parse(raw);
       const walked = walkStrings(parsed, (value) => this.inboundText(value));
@@ -596,7 +640,14 @@ export class Rewriter {
   }
 
   rewriteOutboundValue(value: string): string {
-    return this.outboundText(value, true);
+    const out = this.scrubResidualHot(this.outboundText(value, true));
+    const leaks = this.scanForLeaks(out);
+    if (leaks.length > 0) {
+      this.logLeaks(leaks);
+      throw new LeakError(leaks);
+    }
+    this.enforceRiskGate(out);
+    return out;
   }
 
   private detectAndMap(text: string): void {
@@ -908,10 +959,17 @@ export class Rewriter {
     this.dirty = false;
   }
 
+  private findCI(automaton: AhoCorasick, text: string): Match[] {
+    const folded = foldText(text);
+    return automaton
+      .find(folded.folded)
+      .map((match) => unmapFolded(match, folded, text.length));
+  }
+
   private findForward(text: string): Match[] {
     let matches = mergeMatches(
       this.forwardCS.find(text),
-      this.forwardCI.find(text.toLowerCase())
+      this.findCI(this.forwardCI, text)
     );
     if (this.termPatterns.size > 0) {
       matches = matches.filter((match) => {
@@ -928,10 +986,10 @@ export class Rewriter {
     return wsMatches.length > 0 ? mergeMatches(matches, wsMatches) : matches;
   }
 
-  /** Multi-word terms split by tabs/newlines/extra spaces miss literal matching. */
   private findWhitespaceTerms(text: string): Match[] {
-    if (this.termWs.size === 0 || !/[\n\r\t\v\f]| {2,}/.test(text)) return [];
-    const lower = text.toLowerCase();
+    if (this.termWs.size === 0 || !/[^\S ]| {2,}/.test(text)) return [];
+    const folded = foldText(text);
+    const lower = folded.folded;
     let norm = "";
     const normStart: number[] = [];
     const normEnd: number[] = [];
@@ -952,8 +1010,11 @@ export class Rewriter {
     }
     const out: Match[] = [];
     for (const m of this.termWs.find(norm)) {
-      const start = normStart[m.start]!;
-      const end = normEnd[m.end - 1]!;
+      const foldedStart = normStart[m.start]!;
+      const foldedEnd = normEnd[m.end - 1]!;
+      const start = folded.toOrig[foldedStart]!;
+      let end = folded.toOrig[foldedEnd] ?? text.length;
+      if (end <= start) end = (folded.toOrig[foldedEnd - 1] ?? start) + 1;
       if (!isWordBounded(text, start, end, true)) continue;
       out.push({ start, end, pattern: m.pattern, value: m.value });
     }
@@ -963,8 +1024,8 @@ export class Rewriter {
   private findReverse(text: string): Match[] {
     return mergeMatches(
       this.reverseCS.find(text),
-      this.reverseCI.find(text.toLowerCase())
-    );
+      this.findCI(this.reverseCI, text)
+    ).filter((match) => isWordBounded(text, match.start, match.end));
   }
 
   private logLeaks(leaks: Leak[]): void {
@@ -1055,4 +1116,36 @@ function isWordBounded(
   const afterOk =
     !isWordChar(after) || segAfter || (allowSegment && after === "_");
   return beforeOk && afterOk;
+}
+
+interface FoldedText {
+  folded: string;
+  /** Per folded code unit: index of the original char it came from. */
+  toOrig: number[];
+}
+
+/**
+ * Case-fold for CI matching with an offset map back to the original text.
+ * Plain toLowerCase() is not length-preserving ("İ" → 2 code units), which
+ * shifted CI match offsets and corrupted replacements.
+ */
+function foldText(text: string): FoldedText {
+  let folded = "";
+  const toOrig: number[] = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const lower = text[i]!.toLowerCase();
+    for (let u = 0; u < lower.length; u += 1) {
+      folded += lower[u];
+      toOrig.push(i);
+    }
+  }
+  toOrig.push(text.length);
+  return { folded, toOrig };
+}
+
+function unmapFolded(match: Match, folded: FoldedText, originalLength: number): Match {
+  const start = folded.toOrig[match.start] ?? originalLength;
+  let end = folded.toOrig[match.end] ?? originalLength;
+  if (end <= start) end = (folded.toOrig[match.end - 1] ?? start) + 1;
+  return { ...match, start, end: Math.min(end, originalLength) };
 }

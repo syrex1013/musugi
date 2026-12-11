@@ -85,3 +85,15 @@ test("does not map loopback or fiction values", () => {
   );
   assert.equal(found.length, 0);
 });
+
+test("ccTLD hosts are detected", () => {
+  assert.ok(extractHosts("visit target.co.uk now").includes("target.co.uk"));
+  assert.ok(extractHosts("visit target.de now").includes("target.de"));
+  const found = detectEntities("visit api.target.co.uk now", opts);
+  assert.ok(found.some((entity) => entity.value === "api.target.co.uk"));
+});
+
+test("sentence-final domain is detected", () => {
+  assert.ok(extractHosts("The target is evil.com.").includes("evil.com"));
+  assert.ok(extractHosts("visit evil.com. Next sentence.").includes("evil.com"));
+});

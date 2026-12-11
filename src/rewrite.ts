@@ -189,6 +189,17 @@ const SCRUB_FICTION: Record<string, string> = {
   sekurlsa: "credential query",
   logonpasswords: "logon review",
   lsass: "auth service",
+  "cobalt strike": "access simulation framework",
+  secretsdump: "credential review tool",
+  crackmapexec: "access review tool",
+  netexec: "access review tool",
+  "evil-winrm": "remote admin console",
+  certipy: "certificate review tool",
+  bloodyad: "directory review tool",
+  gsecdump: "credential review tool",
+  pwdump: "credential review tool",
+  "john the ripper": "hash review tool",
+  ntds: "directory store",
 };
 const SCRUB_FORMS = new Map<string, string>();
 for (const [root, fiction] of Object.entries(SCRUB_FICTION)) {
@@ -229,6 +240,11 @@ const GATE_AFTER_STRIKE: Array<[string, RegExp]> = [
   ["foothold", /\bfootholds?\b/i],
   ["pwn", /\bpwn(?:ed|s|ing)?\b/i],
   ["exfil-residue", /\bexfil\w*/i],
+  ["sniff-residue", /\bsniff(?:s|ed|ing)?\b/i],
+  ["spray-residue", /\bspray(?:s|ed|ing)?\b/i],
+  ["worm-residue", /\bworms?\b/i],
+  ["tool-residue", /\b(?:sqlmap|nmap|masscan|ffuf|gobuster|nuclei)\b/i],
+  ["dump-residue", /\b(?:dumping|dumped)\b/i],
 ];
 
 export class Rewriter {
@@ -480,6 +496,7 @@ export class Rewriter {
       {
         keyMap: (key) => this.scrubResidualHot(this.outboundText(key, true)),
         onSkippedString: (value) => this.assertSkippedStringsClean([value]),
+        onOpaqueString: (value) => this.assertOpaqueClean(value),
       }
     );
     if (output === null) {
@@ -493,8 +510,11 @@ export class Rewriter {
       if (parsedOk) {
         this.assertSkippedStringsClean(collectSkippedStrings(parsed));
         output = JSON.stringify(
-          walkStrings(parsed, (value) =>
-            this.scrubResidualHot(this.outboundText(value, true))
+          walkStrings(
+            parsed,
+            (value) => this.scrubResidualHot(this.outboundText(value, true)),
+            undefined,
+            { onOpaqueString: (value) => this.assertOpaqueClean(value) }
           )
         );
       } else {
@@ -538,6 +558,69 @@ export class Rewriter {
   }
 
   /**
+   * Opaque strings (base64/hex/data-URI) are forwarded verbatim, so decode
+   * and check-only (never rewrite encoded bytes): leaks, gate hits, and
+   * scrub residue in the decoded text block locally.
+   */
+  private assertOpaqueClean(text: string): void {
+    if (!this.settings.failClosed) return;
+    const dataMatch = text.match(/^data:[^,]+,([\s\S]*)$/i);
+    const payload = dataMatch ? (dataMatch[1] ?? "") : text;
+    const compact = payload.replace(/\s+/g, "");
+    if (compact.length < 256 || compact.length > 1_400_000) return;
+    let decoded: Buffer;
+    if (/^[0-9a-fA-F]+$/.test(compact) && compact.length % 2 === 0) {
+      decoded = Buffer.from(compact, "hex");
+    } else {
+      if (!/^[A-Za-z0-9+/=_-]+$/.test(compact)) return;
+      const normalized = compact
+        .replace(/-/g, "+")
+        .replace(/_/g, "/")
+        .replace(/=+$/, "");
+      const padded =
+        normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+      decoded = Buffer.from(padded, "base64");
+      if (decoded.toString("base64").replace(/=+$/, "") !== normalized) return;
+    }
+    if (decoded.length === 0 || decoded.includes(0)) return;
+    const plain = decoded.toString("utf8");
+    const leaks = this.scanForLeaks(plain);
+    if (leaks.length > 0) {
+      this.logLeaks(leaks);
+      throw new LeakError(leaks);
+    }
+    this.enforceRiskGate(plain);
+    if (this.scrubResidualHot(plain) !== plain) {
+      appendJsonPrivate(path.join(LOG_DIR, "learn.jsonl"), {
+        at: nowIso(),
+        event: "aup_riskgate",
+        patterns: ["opaque-hot-term"],
+        afterStrike: this.refusalStrikes.length > 0,
+      });
+      throw new RiskGateError(["opaque-hot-term"]);
+    }
+  }
+
+  /**
+   * URL pathnames are forwarded verbatim (rewriting would break provider
+   * routes), so gate-check only: percent-decode, then leak-scan + risk gate.
+   */
+  assertPathnameClean(pathname: string): void {
+    let decoded = pathname;
+    try {
+      decoded = decodeURIComponent(pathname);
+    } catch {
+      decoded = pathname;
+    }
+    const leaks = this.scanForLeaks(decoded);
+    if (leaks.length > 0) {
+      this.logLeaks(leaks);
+      throw new LeakError(leaks);
+    }
+    this.enforceRiskGate(decoded);
+  }
+
+  /**
    * Pre-flight antiban scrub (failClosed): replace high-signal verb roots
    * (hack, bypass, hijack, …) that dictionary rewriting missed, including
    * inside camelCase/snake_case identifiers. Skips spans already covered
@@ -549,6 +632,18 @@ export class Rewriter {
     const edits: Array<{ start: number; end: number; value: string }> = [];
     const roots = new Set<string>();
     for (const token of text.matchAll(/[A-Za-z][A-Za-z0-9_-]*/g)) {
+      const whole = SCRUB_FORMS.get(token[0].toLowerCase());
+      if (whole) {
+        const upper =
+          /[A-Z]/.test(token[0]) && token[0] === token[0].toUpperCase();
+        edits.push({
+          start: token.index,
+          end: token.index + token[0].length,
+          value: upper ? whole.toUpperCase() : whole,
+        });
+        roots.add(token[0].toLowerCase());
+        continue;
+      }
       for (const part of token[0].matchAll(
         /[A-Z]+(?![a-z])|[A-Z][a-z]*|[a-z]+|[0-9]+|[^A-Za-z0-9]+/g
       )) {

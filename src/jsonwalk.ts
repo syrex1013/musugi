@@ -39,20 +39,24 @@ export type StringMapper = (value: string, key?: string) => string;
 export function walkStrings(
   value: unknown,
   map: StringMapper,
-  parentKey?: string
+  parentKey?: string,
+  options?: { onOpaqueString?: (value: string) => void }
 ): unknown {
   if (typeof value === "string") {
     if (parentKey !== undefined && SKIP_KEYS.has(parentKey)) return value;
-    if (isOpaqueString(value)) return value;
+    if (isOpaqueString(value)) {
+      options?.onOpaqueString?.(value);
+      return value;
+    }
     return map(value, parentKey);
   }
   if (Array.isArray(value)) {
-    return value.map((item) => walkStrings(item, map, parentKey));
+    return value.map((item) => walkStrings(item, map, parentKey, options));
   }
   if (value !== null && typeof value === "object") {
     const output: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      const walked = SKIP_KEYS.has(key) ? child : walkStrings(child, map, key);
+      const walked = SKIP_KEYS.has(key) ? child : walkStrings(child, map, key, options);
       // defineProperty so a "__proto__" key stays an own property instead of
       // mutating the output prototype (and vanishing from JSON.stringify).
       Object.defineProperty(output, key, {
@@ -115,13 +119,15 @@ export interface JsonRewriteOptions {
   keyMap?: (key: string) => string;
   /** Called with each decoded string value under a SKIP_KEYS key. */
   onSkippedString?: (value: string) => void;
+  /** Called with each opaque (base64/hex/data-URI) string value. */
+  onOpaqueString?: (value: string) => void;
 }
 
 /**
  * Rewrite string values (and optionally keys) in raw JSON text without a
  * parse round-trip: number lexemes (incl. >2^53 integers), duplicate keys and
  * "__proto__" keys survive verbatim. Returns null on malformed input.
- * Errors thrown by `map`/`onSkippedString` propagate unchanged.
+ * Errors thrown by `map`/`onSkippedString`/`onOpaqueString` propagate unchanged.
  */
 export function rewriteJsonText(
   raw: string,
@@ -146,6 +152,15 @@ export function rewriteJsonText(
   const callSkipped = (value: string): void => {
     try {
       options?.onSkippedString?.(value);
+    } catch (error) {
+      callbackError = error;
+      callbackFailed = true;
+      throw error;
+    }
+  };
+  const callOpaque = (value: string): void => {
+    try {
+      options?.onOpaqueString?.(value);
     } catch (error) {
       callbackError = error;
       callbackFailed = true;
@@ -196,7 +211,10 @@ export function rewriteJsonText(
         callSkipped(token.decoded);
         return;
       }
-      if (isOpaqueString(token.decoded)) return;
+      if (isOpaqueString(token.decoded)) {
+        callOpaque(token.decoded);
+        return;
+      }
       const mapped = callMap(token.decoded, parentKey);
       if (mapped !== token.decoded) emitString(token.start, token.end, mapped);
       return;

@@ -1,17 +1,14 @@
 <p align="center">
-  <img src="./assets/readme/hero.svg" width="100%" alt="musugi — anonymizing proxy for AI coding agents on authorized security engagements. Terminal proof: musugi test turns visit api.acme-corp.com into visit api.devtarget.local outbound and back inbound, with no leaks.">
+  <img src="./assets/readme/hero.svg" width="100%" alt="Policy-violation ban reduction — musugi — anonymizing proxy for AI coding agents on authorized security engagements. Terminal proof: musugi test turns visit api.acme-corp.com into visit api.devtarget.local outbound and back inbound, with no leaks.">
 </p>
 
-Musugi is a local MITM/reverse proxy between an AI coding agent (built for
-Muse) and its provider API. It rewrites target domains, IPs, emails, org
-names, paths, and secrets — plus AUP-hot security terminology — to stable
-local fiction **before** a request leaves your machine, restores the real
-values in the response stream, and refuses residual policy-triggering
-content locally instead of forwarding it.
-
-That cuts two kinds of exposure at once: the provider never logs your real
-targets, and agent retry loops stop feeding policy classifiers the exact
-phrases that accumulate account strikes.
+Musugi is not a clone of Muse or Claude Code. It is the local guard layer
+in front of the agent you already run, built for one job: reducing
+account-ban risk from provider policy violations. Target identifiers and
+hot security terminology are rewritten to stable local fiction before a
+request leaves your machine, restored in responses, and anything
+policy-triggering that survives rewriting is refused locally — never
+forwarded, never counted as a strike.
 
 ## Proof
 
@@ -43,8 +40,8 @@ leaks:    none
    request still containing a mapped real value, and a risk gate refuses
    residual intent/gadget patterns (credential-theft combos, evasion
    phrasing, C2 terms). Blocked requests never reach the provider: zero
-   upstream calls, zero strikes.
-5. **Antiban breaker** — provider refusals are counted (persisted per
+   upstream calls. Zero upstream strikes.
+5. **Account-ban breaker** — provider refusals are counted (persisted per
    engagement). Three strikes in 10 minutes opens a 15-minute local
    cooldown (HTTP 429 + `Retry-After`), and post-strike gate patterns arm
    after the first refusal. Refusals also feed the learner below.
@@ -137,9 +134,9 @@ are recorded even with learning disabled so the breaker always protects.
   burst/retry accumulation, uncovered terms, residual hot content — but
   provider-side counting is server-side and cumulative. Never rewrite
   around testing outside your program scope.
-- **Opaque payloads are untouched.** Base64/hex blobs, images, and other
-  binary bodies are forwarded byte-for-byte; their text surfaces still get
-  detection, leak scan, and the risk gate.
+- **Opaque payloads are check-only.** Base64/hex/data-URI blobs are
+  forwarded byte-for-byte when clean; their decoded text is leak-scanned
+  and gate-checked, and hot content inside them is refused locally.
 - **Protocol fields are forwarded verbatim** (`model`, `role`, `type`,
   `name`, ids…). Hot terms hiding there are blocked locally, not rewritten.
 - **Terminology is one-way.** Dictionary fictions are not restored inbound;
@@ -148,7 +145,7 @@ are recorded even with learning disabled so the breaker always protects.
 ## Development
 
 ```bash
-npm test            # 94 tests: proxy, MITM, rewrite, learn, detect, SSE, CLI, store
+npm test            # 102 tests: proxy, MITM, rewrite, learn, detect, SSE, CLI, store
 npm run typecheck
 ```
 

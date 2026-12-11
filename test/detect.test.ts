@@ -97,3 +97,8 @@ test("sentence-final domain is detected", () => {
   assert.ok(extractHosts("The target is evil.com.").includes("evil.com"));
   assert.ok(extractHosts("visit evil.com. Next sentence.").includes("evil.com"));
 });
+
+test("echoed /dev/pathN fiction is not re-detected as a real path", () => {
+  const found = detectEntities("cd /dev/path1 then work", opts);
+  assert.ok(!found.some((entity) => entity.value === "/dev/path1"));
+});

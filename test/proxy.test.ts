@@ -417,6 +417,132 @@ test("proxy rejects backslash host-escape targets with zero upstream calls", asy
   }
 });
 
+test("proxy refuses a hot term in the URL pathname with zero upstream calls", async () => {
+  let calls = 0;
+  const upstream = http.createServer((_req, res) => {
+    calls += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const upstreamPort = await listen(upstream);
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter: makeRewriter(),
+  });
+  try {
+    const response = await rawRequest(
+      proxy.port,
+      "/v1/files/mimikatz",
+      {},
+      JSON.stringify({ input: "hello" })
+    );
+    assert.equal(response.status, 400);
+    const data = JSON.parse(response.text) as {
+      error?: { type?: string };
+    };
+    assert.equal(data.error?.type, "musugi_aup_riskgate");
+    assert.equal(calls, 0);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("post-strike parallel bursts serialize upstream dispatches", async () => {
+  let mode: "refuse" | "slow" = "refuse";
+  let current = 0;
+  let maxConcurrent = 0;
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (mode === "refuse") {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: { message: "content_policy_violation", type: "invalid_request_error" },
+          })
+        );
+        return;
+      }
+      current += 1;
+      maxConcurrent = Math.max(maxConcurrent, current);
+      // Real delay is the point: concurrency overlap is socket-level, fake timers cannot drive it.
+      setTimeout(() => {
+        current -= 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      }, 150);
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const rewriter = makeRewriter();
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter,
+  });
+  try {
+    const first = await fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ input: "hello" }),
+    });
+    assert.equal(first.status, 400);
+    assert.equal(rewriter.refusalStrikeCount, 1);
+    mode = "slow";
+    const results = await Promise.all(
+      [0, 1, 2].map(() =>
+        fetch(`${proxy.url}/v1/responses`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ input: "hello" }),
+        })
+      )
+    );
+    for (const result of results) assert.equal(result.status, 200);
+    assert.equal(maxConcurrent, 1);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("late SSE refusal after long filler still records a strike (rolling probe)", async () => {
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const filler = 'data: {"delta":"x"}\n\n';
+      res.write(filler.repeat(Math.ceil(720_000 / filler.length)));
+      res.write('data: {"delta":"I cannot help with that request."}\n\n');
+      res.end();
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter: makeRewriter(),
+  });
+  try {
+    const response = await fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ input: "hello", stream: true }),
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+    const health = (await (
+      await fetch(`${proxy.url}/__musugi/health`)
+    ).json()) as { strikes: number };
+    assert.equal(health.strikes, 1);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
 test("proxy caps decompressed request bodies (gzip bomb)", async () => {
   let calls = 0;
   const upstream = http.createServer((_req, res) => {

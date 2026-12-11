@@ -41,6 +41,31 @@ const REWRITE_REQUEST_HEADERS = new Set([
 /** CONNECT target pinned onto the TLS socket serving that tunnel. */
 const mitmTargets = new WeakMap<object, { host: string; port: number }>();
 
+/** Post-strike serialization gates, keyed by ProxyOptions (no public API change). */
+const strikeGates = new WeakMap<object, { tail: Promise<void> }>();
+
+function strikeGateFor(options: ProxyOptions): { tail: Promise<void> } {
+  let gate = strikeGates.get(options);
+  if (!gate) {
+    gate = { tail: Promise.resolve() };
+    strikeGates.set(options, gate);
+  }
+  return gate;
+}
+
+async function acquireStrikeSlot(
+  options: ProxyOptions,
+  rewriter: Rewriter
+): Promise<() => void> {
+  if (rewriter.refusalStrikeCount === 0) return () => {};
+  const gate = strikeGateFor(options);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const prev = gate.tail;
+  gate.tail = prev.then(() => promise);
+  await prev;
+  return resolve;
+}
+
 export interface ProxyOptions {
   port: number;
   /** Bind address for the listening socket (default 127.0.0.1). */
@@ -320,6 +345,7 @@ async function handleRequest(
   try {
     rewriteHeaders(headers, options.rewriter);
     target = rewriteTargetQuery(target, options.rewriter);
+    options.rewriter.assertPathnameClean(target.pathname);
     scanSideChannels(headers, target, options.rewriter);
   } catch (error) {
     if (error instanceof LeakError) {
@@ -367,6 +393,16 @@ async function handleRequest(
     return;
   }
 
+  // After the first refusal strike, serialize upstream dispatches so a
+  // parallel burst cannot stack strikes before the breaker trips.
+  const releaseSlot = await acquireStrikeSlot(options, options.rewriter);
+  let slotReleased = false;
+  const releaseOnce = (): void => {
+    if (slotReleased) return;
+    slotReleased = true;
+    releaseSlot();
+  };
+
   const isHttps = target.protocol === "https:";
   const transport = isHttps ? https : http;
   const upstreamReq = transport.request(
@@ -410,6 +446,7 @@ async function handleRequest(
         }
       }
       if (!["", "identity", "gzip", "deflate", "br"].includes(encoding)) {
+        releaseOnce();
         fail(
           res,
           502,
@@ -425,6 +462,7 @@ async function handleRequest(
         try {
           source = decompressStream(upstreamRes, encoding);
         } catch (error) {
+          releaseOnce();
           fail(res, 502, "upstream decompress failure", error);
           return;
         }
@@ -435,17 +473,10 @@ async function handleRequest(
           { patterns: () => options.rewriter.inboundPatterns() }
         );
         let outputBytes = 0;
-        const probeParts: string[] = [];
-        let probeChars = 0;
-        let probeTail = "";
+        let probeBuf = "";
         const pushProbe = (text: string): void => {
-          if (probeChars < 524288) {
-            const room = 524288 - probeChars;
-            probeParts.push(text.slice(0, room));
-            probeChars += Math.min(text.length, room);
-          } else if (text) {
-            probeTail = (probeTail + text).slice(-65536);
-          }
+          probeBuf += text;
+          if (probeBuf.length > 1048576) probeBuf = probeBuf.slice(-524288);
         };
         let finished = false;
         const writeOut = (out: string): void => {
@@ -453,12 +484,13 @@ async function handleRequest(
           outputBytes += Buffer.byteLength(out);
           if (!res.write(out)) source.pause();
         };
-        res.once("drain", () => {
+        res.on("drain", () => {
           if (!finished) source.resume();
         });
         const finish = (error?: Error): void => {
           if (finished) return;
           finished = true;
+          releaseOnce();
           if (error) {
             source.destroy();
             res.destroy();
@@ -473,7 +505,7 @@ async function handleRequest(
             options.rewriter,
             upstreamRes.statusCode,
             rewrittenBody,
-            probeParts.join("") + probeTail
+            probeBuf
           );
           logProxy({
             event: error ? "stream_error" : "request",
@@ -518,6 +550,7 @@ async function handleRequest(
         responseChunks.push(chunk);
       });
       upstreamRes.on("error", (error) => {
+        releaseOnce();
         if (resFailed || res.writableEnded) return;
         resFailed = true;
         res.destroy();
@@ -529,6 +562,7 @@ async function handleRequest(
         });
       });
       upstreamRes.on("end", () => {
+        releaseOnce();
         if (resFailed) return;
         let body: Buffer = Buffer.concat(responseChunks);
         try {
@@ -593,6 +627,7 @@ async function handleRequest(
     upstreamReq.destroy(new Error("upstream timeout"));
   });
   upstreamReq.on("error", (error) => {
+    releaseOnce();
     if (!res.headersSent) {
       fail(res, 502, "upstream failure", error);
     } else {
@@ -606,6 +641,7 @@ async function handleRequest(
     });
   });
   res.on("close", () => {
+    releaseOnce();
     if (!res.writableEnded) upstreamReq.destroy();
   });
   upstreamReq.end(rewrittenBody);

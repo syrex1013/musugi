@@ -294,6 +294,7 @@ function isFiction(value: string): boolean {
     lower.startsWith("musugi_secret_") ||
     lower.startsWith("/dev/home") ||
     lower.startsWith("/dev/workspace") ||
+    /^\/dev\/path\d+$/.test(lower) ||
     /^127\.0\.0\.\d+$/.test(lower)
   );
 }

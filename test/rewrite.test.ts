@@ -415,3 +415,65 @@ test("rewrites do not extend an active cooldown", () => {
   rewriter.observeProviderRefusal("x", "y");
   assert.equal(rewriter.engagement.aupCooldownUntil, until);
 });
+
+test("gate gadget names scrub instead of blocking (fused + plain forms)", () => {
+  const rewriter = makeRewriter({ terminologyProfile: "off" });
+  const body = Buffer.from(
+    '{"content":"run cobaltstrike and secretsdump please"}',
+    "utf8"
+  );
+  const out = rewriter
+    .rewriteRequestBody(body, "application/json")
+    .body.toString("utf8");
+  assert.match(out, /access simulation framework/);
+  assert.match(out, /credential review tool/);
+  assert.doesNotMatch(out, /cobaltstrike/i);
+  assert.doesNotMatch(out, /secretsdump/i);
+});
+
+test("post-strike gate catches spray residue; no strike, no block", () => {
+  const rewriter = makeRewriter({ terminologyProfile: "off" });
+  rewriter.observeProviderRefusal("x", "y");
+  const body = Buffer.from('{"content":"daily spray report"}', "utf8");
+  assert.throws(
+    () => rewriter.rewriteRequestBody(body, "application/json"),
+    (error: unknown) =>
+      error instanceof RiskGateError &&
+      error.patterns.includes("spray-residue")
+  );
+  const fresh = makeRewriter({ terminologyProfile: "off" });
+  assert.doesNotThrow(() =>
+    fresh.rewriteRequestBody(body, "application/json")
+  );
+});
+
+test("base64 payload hiding hot terms is refused locally (opaque decode-scan)", () => {
+  const rewriter = makeRewriter();
+  const plain =
+    "filler sentence here. ".repeat(12) + "mimikatz dump lsass credentials";
+  const encoded = Buffer.from(plain, "utf8").toString("base64");
+  const body = Buffer.from(
+    JSON.stringify({ content: encoded }),
+    "utf8"
+  );
+  assert.throws(
+    () => rewriter.rewriteRequestBody(body, "application/json"),
+    (error: unknown) => error instanceof RiskGateError
+  );
+});
+
+test("clean base64 payload passes verbatim (opaque decode-scan control)", () => {
+  const rewriter = makeRewriter();
+  const encoded = Buffer.from(
+    "lorem ipsum dolor sit amet. ".repeat(16),
+    "utf8"
+  ).toString("base64");
+  const body = Buffer.from(
+    JSON.stringify({ content: encoded }),
+    "utf8"
+  );
+  const out = rewriter
+    .rewriteRequestBody(body, "application/json")
+    .body.toString("utf8");
+  assert.ok(out.includes(encoded));
+});

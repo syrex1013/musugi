@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/readme/hero.svg" width="100%" alt="Policy-violation ban reduction — musugi — anonymizing proxy for AI coding agents on authorized security engagements. Terminal proof: musugi test turns visit api.acme-corp.com into visit api.devtarget.local outbound and back inbound, with no leaks.">
+  <img src="./assets/readme/hero.svg" width="100%" alt="Policy-violation ban reduction — musugi — local guard layer for AI coding agents, any workload. Terminal proof: musugi test turns visit api.acme-corp.com into visit api.devtarget.local outbound and back inbound, with no leaks.">
 </p>
 
 Musugi is not a clone of Muse or Claude Code. It is the local guard layer
@@ -41,8 +41,8 @@ leaks:    none
    residual intent/gadget patterns (credential-theft combos, evasion
    phrasing, C2 terms). Blocked requests never reach the provider: zero
    upstream calls. Zero upstream strikes.
-5. **Account-ban breaker** — provider refusals are counted (persisted per
-   engagement). Three strikes in 10 minutes opens a 15-minute local
+5. **Account-ban breaker** — provider refusals are counted (persisted
+   across restarts). Three strikes in 10 minutes opens a 15-minute local
    cooldown (HTTP 429 + `Retry-After`), and post-strike gate patterns arm
    after the first refusal. Refusals also feed the learner below.
 
@@ -58,31 +58,32 @@ Requires Node ≥ 23.6. MITM mode additionally shells out to `openssl`
 ```bash
 git clone <this-repo> musugi && cd musugi
 
-# 1. Create an engagement and map your in-scope targets
-node src/cli.ts init acme --domain acme-corp.com --org Acme
+# Zero-config: no engagement, no setup required. Terminology rewriting,
+# the local gate, refusal learning, and the antiban breaker are active
+# from the first request, and auto-detected identifiers are mapped on
+# the fly into a default bucket — for any workload you run through your
+# agent, not only pentest engagements.
+node src/cli.ts test "visit api.acme-corp.com"     # preview rewriting
 
-# 2. Preview rewriting without any proxy running
-node src/cli.ts test "visit api.acme-corp.com"
+# Launch Muse through the proxy in one step:
+node src/cli.ts run -- exec "review the staging API"
 
-# 3. Point Muse at the local proxy (patches ~/.config/muse/settings.json)
-node src/cli.ts setup --write
-
-# 4. Run the proxy, then use Muse normally (separate terminal)
+# Or point Muse at a long-running proxy (separate terminal):
+node src/cli.ts setup --write   # once: patches ~/.config/muse/settings.json
 node src/cli.ts proxy --port 18080
 ```
 
-Or launch Muse through the proxy in one step:
-
-```bash
-node src/cli.ts run -- exec "review the staging API"
-```
+Named engagements are optional organizers, not prerequisites:
+`node src/cli.ts init acme --domain acme-corp.com --org Acme` keeps
+mappings, scope, and learned terms for one target set separate from the
+default bucket. Pass `--engagement acme` to any command to switch.
 
 Prefer zero-config interception? MITM mode terminates TLS locally for
 intercepted hosts and needs no base-URL change:
 
 ```bash
 node src/cli.ts proxy --mitm --host api.meta.ai
-musugi setup   # prints the endpoint_transport.proxy / ca_bundle snippet
+node src/cli.ts setup   # prints the endpoint_transport.proxy / ca_bundle snippet
 ```
 
 ## Commands
@@ -132,8 +133,9 @@ are recorded even with learning disabled so the breaker always protects.
 
 - **Not a guarantee.** Musugi removes the strike paths it controls —
   burst/retry accumulation, uncovered terms, residual hot content — but
-  provider-side counting is server-side and cumulative. Never rewrite
-  around testing outside your program scope.
+  provider-side counting is server-side and cumulative, and no local
+  layer makes prohibited content compliant — musugi only cuts the
+  accidentally-fixable strike paths it controls.
 - **Opaque payloads are check-only.** Base64/hex/data-URI blobs are
   forwarded byte-for-byte when clean; their decoded text is leak-scanned
   and gate-checked, and hot content inside them is refused locally.
@@ -155,4 +157,5 @@ as sensitive.
 
 ## License
 
-MIT. For authorized security engagements only.
+MIT. Your activity, your responsibility: musugi cuts accidental strike
+paths; it does not make prohibited content compliant.

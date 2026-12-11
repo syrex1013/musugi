@@ -533,11 +533,15 @@ export function observeRefusal(options: {
     if (term.source === "heuristic") term.source = "refusal";
 
     let promoted = false;
+    // Two evidence paths: repeated refusals (score threshold, hits>=2), or a
+    // candidate already sighted in traffic (hits>=3 incl. this refusal) on
+    // its first refusal. A single sighting alone never promotes.
     if (
       term.status === "candidate" &&
       options.settings.learnAutoPromote &&
-      term.score >= options.settings.learnPromoteScore &&
-      term.hits >= 2
+      term.score >= 1 &&
+      term.hits >= 2 &&
+      (term.score >= options.settings.learnPromoteScore || term.hits >= 3)
     ) {
       term.status = "active";
       promoted = true;
@@ -554,6 +558,32 @@ export function observeRefusal(options: {
   // Cap queue size: keep active + top candidates.
   trimLearned(options.learned, 200);
   return hits;
+}
+
+/**
+ * Positive signal: a candidate that keeps appearing in traffic the provider
+ * accepts is probably benign in this context, so each successful sighting
+ * decays its refusal score by one. Active terms are never demoted here —
+ * protection already earned stays until a human rejects it.
+ */
+export function observeOutboundSuccess(options: {
+  learned: LearnedTerm[];
+  outboundText: string;
+}): string[] {
+  const candidates = options.learned.filter(
+    (term) => term.status === "candidate" && term.score > 0
+  );
+  if (candidates.length === 0) return [];
+  const lower = options.outboundText.toLowerCase();
+  const now = nowIso();
+  const decayed: string[] = [];
+  for (const term of candidates) {
+    if (!lower.includes(term.pattern.toLowerCase())) continue;
+    term.score = Math.max(0, term.score - 1);
+    term.updatedAt = now;
+    decayed.push(term.pattern);
+  }
+  return decayed;
 }
 
 export function suggestFromText(options: {
@@ -582,9 +612,11 @@ export function suggestFromText(options: {
       options.learned.push(term);
     } else if (term.status === "rejected") {
       continue;
-    } else {
-      term.updatedAt = now;
     }
+    // Sightings are evidence too: a candidate already seen in traffic can
+    // promote on its first refusal (see observeRefusal).
+    term.hits += 1;
+    term.updatedAt = now;
     out.push(term);
   }
   trimLearned(options.learned, 200);

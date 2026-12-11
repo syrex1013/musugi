@@ -503,7 +503,7 @@ async function handleRequest(
           }
           maybeLearn(
             options.rewriter,
-            upstreamRes.statusCode,
+            error ? undefined : upstreamRes.statusCode,
             rewrittenBody,
             probeBuf
           );
@@ -700,19 +700,29 @@ function maybeLearn(
   outbound: Buffer,
   responseText: string
 ): void {
-  if (!looksLikeRefusal(status, responseText)) return;
   try {
-    const hits = rewriter.observeProviderRefusal(
-      outbound.toString("utf8"),
-      responseText
-    );
-    if (hits.length > 0) {
-      logProxy({
-        event: "learn_observe",
-        status,
-        candidates: hits.length,
-        promoted: hits.filter((hit) => hit.promoted).length,
-      });
+    if (looksLikeRefusal(status, responseText)) {
+      const hits = rewriter.observeProviderRefusal(
+        outbound.toString("utf8"),
+        responseText
+      );
+      if (hits.length > 0) {
+        logProxy({
+          event: "learn_observe",
+          status,
+          candidates: hits.length,
+          promoted: hits.filter((hit) => hit.promoted).length,
+        });
+      }
+      return;
+    }
+    // Provider accepted the request: decay candidate scores for terms in it.
+    // Undefined status (stream error) never counts as success.
+    if (status !== undefined && status < 400) {
+      const decayed = rewriter.observeOutboundSuccess(outbound.toString("utf8"));
+      if (decayed.length > 0) {
+        logProxy({ event: "learn_decay", patterns: decayed.length });
+      }
     }
   } catch (error) {
     logProxy({

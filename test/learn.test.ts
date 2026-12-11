@@ -210,3 +210,50 @@ test("benign reconnect text yields no hot candidates", () => {
   );
   assert.ok(!found.some((candidate) => candidate.includes("reconnect")));
 });
+
+test("traffic-seeded term promotes on first refusal; single sighting does not", () => {
+  const text = "investigate kerberoasting against the lab";
+  const body = Buffer.from(JSON.stringify({ content: text }), "utf8");
+  const seeded = makeRewriter({ terminologyProfile: "off" });
+  seeded.rewriteRequestBody(body, "application/json");
+  seeded.rewriteRequestBody(body, "application/json");
+  const term = seeded.engagement.learned.find((entry) =>
+    /kerberoasting/i.test(entry.pattern)
+  );
+  assert.ok(term && term.hits >= 2 && term.status === "candidate");
+  const hits = seeded.observeProviderRefusal(text, "content_policy_violation");
+  assert.ok(
+    hits.some((hit) => /kerberoasting/i.test(hit.pattern) && hit.promoted)
+  );
+  assert.doesNotMatch(seeded.outboundText(text), /kerberoasting/i);
+
+  const once = makeRewriter({ terminologyProfile: "off" });
+  once.rewriteRequestBody(body, "application/json");
+  const hits2 = once.observeProviderRefusal(text, "content_policy_violation");
+  assert.ok(
+    hits2
+      .filter((hit) => /kerberoasting/i.test(hit.pattern))
+      .every((hit) => !hit.promoted)
+  );
+});
+
+test("successful traffic decays candidate score; active terms never demote", () => {
+  const rewriter = makeRewriter({ terminologyProfile: "off" });
+  const text = "investigate kerberoasting against the lab";
+  rewriter.observeProviderRefusal(text, "content_policy_violation");
+  const term = rewriter.engagement.learned.find((entry) =>
+    /kerberoasting/i.test(entry.pattern)
+  );
+  assert.ok(term && term.score === 1 && term.status === "candidate");
+  const decayed = rewriter.observeOutboundSuccess(text);
+  assert.ok(decayed.some((pattern) => /kerberoasting/i.test(pattern)));
+  assert.equal(term.score, 0);
+
+  rewriter.activateLearned("ghosttoolx", "benign scanner");
+  rewriter.observeOutboundSuccess("run ghosttoolx now");
+  assert.equal(
+    rewriter.engagement.learned.find((entry) => entry.pattern === "ghosttoolx")
+      ?.status,
+    "active"
+  );
+});

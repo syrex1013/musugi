@@ -657,3 +657,68 @@ test("proxy restores fiction hosts in Location headers", async () => {
     await close(upstream);
   }
 });
+
+test("proxy learns from traffic: refusal scores candidate, success decays it", async () => {
+  let mode = "refuse";
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (mode === "refuse") {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: { message: "content_policy_violation", type: "invalid_request_error" },
+          })
+        );
+      } else {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      }
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const engagement = newEngagement("test");
+  const settings: Settings = {
+    terminologyProfile: "off",
+    failClosed: true,
+    autoDetect: true,
+    ignoreDomains: ["github.com", "meta.ai"],
+    learnEnabled: true,
+    learnAutoPromote: true,
+    learnPromoteScore: 2,
+  };
+  const rewriter = new Rewriter({
+    engagement,
+    settings,
+    homeDir: "/Users/adrian",
+    workspaceRoot: "/Users/adrian/Projects/Musugi",
+  });
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter,
+  });
+  const send = () =>
+    fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ input: "investigate kerberoasting against the lab" }),
+    });
+  try {
+    const refused = await send();
+    await refused.text();
+    assert.equal(refused.status, 400);
+    const candidate = engagement.learned.find((term) =>
+      /kerberoasting/i.test(term.pattern)
+    );
+    assert.ok(candidate && candidate.score === 1 && candidate.status === "candidate");
+    mode = "ok";
+    const accepted = await send();
+    await accepted.text();
+    assert.equal(accepted.status, 200);
+    assert.equal(candidate.score, 0);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});

@@ -8,6 +8,8 @@ import { rewriteSSEBuffer } from "./sse.ts";
 import {
   activateTerm,
   activeLearnedEntries,
+  isHotPhrase,
+  observeOutboundSuccess,
   observeRefusal,
   patternVariants,
   rejectTerm,
@@ -386,6 +388,58 @@ export class Rewriter {
     return added;
   }
 
+  /**
+   * Autonomous seeding: residual hot vocabulary in outbound traffic becomes
+   * candidates without a refusal or CLI command. Each sighting bumps hits,
+   * so a term already seen in traffic promotes on its first refusal instead
+   * of costing a second strike. Only new candidates persist immediately;
+   * hit bumps ride the next save.
+   */
+  private seedLearnedFromText(raw: string): void {
+    if (!this.settings.learnEnabled || !isHotPhrase(raw)) return;
+    const known = this.knownSoftPatterns();
+    for (const mapping of this.engagement.mappings) {
+      known.add(mapping.real.toLowerCase());
+      known.add(mapping.fiction.toLowerCase());
+    }
+    const before = new Set(
+      this.engagement.learned.map((term) => term.pattern.toLowerCase())
+    );
+    suggestFromText({
+      learned: this.engagement.learned,
+      text: raw,
+      orgFiction: this.engagement.orgFiction,
+      knownPatterns: known,
+    });
+    if (
+      this.engagement.learned.some(
+        (term) => !before.has(term.pattern.toLowerCase())
+      )
+    ) {
+      this.dirty = true;
+      this.onChange?.();
+    }
+  }
+
+  /** Successful outbound completion: decay candidate scores (see learn.ts). */
+  observeOutboundSuccess(outboundText: string): string[] {
+    if (!this.settings.learnEnabled) return [];
+    const decayed = observeOutboundSuccess({
+      learned: this.engagement.learned,
+      outboundText,
+    });
+    if (decayed.length > 0) {
+      this.dirty = true;
+      this.onChange?.();
+      appendJsonPrivate(path.join(LOG_DIR, "learn.jsonl"), {
+        at: nowIso(),
+        event: "success_decay",
+        patterns: decayed,
+      });
+    }
+    return decayed;
+  }
+
   activateLearned(pattern: string, fiction?: string): LearnedTerm {
     const term = activateTerm(
       this.engagement.learned,
@@ -529,6 +583,7 @@ export class Rewriter {
       throw new LeakError(leaks);
     }
     this.enforceRiskGate(output);
+    this.seedLearnedFromText(raw);
 
     return {
       body: Buffer.from(output, "utf8"),

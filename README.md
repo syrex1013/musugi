@@ -117,8 +117,8 @@ Defaults for new installs:
 | `failClosed` | on | Leak scan, scrub, and risk gate refuse locally instead of forwarding |
 | `terminologyProfile` | `strict` | `strict` / `balanced` / `off` dictionary coverage |
 | `autoDetect` | on | Auto-map detected entities in request text |
-| `learnEnabled` / `learnAutoPromote` | on / on | Learn hot terms from provider refusals; promotion needs ≥2 distinct refusals |
-| `learnPromoteScore` | 2 | Score threshold for auto-promotion |
+| `learnEnabled` / `learnAutoPromote` | on / on | Learn hot terms from traffic + provider refusals; terms already seen in traffic promote on first refusal, successes decay candidate scores |
+| `learnPromoteScore` | 2 | Refusal-score threshold for auto-promotion of unseen terms |
 
 Inspect or change any of these with `musugi settings` — e.g.
 `musugi settings --promote-score 1 --terminology balanced`.
@@ -145,7 +145,7 @@ are recorded even with learning disabled so the breaker always protects.
 ## Development
 
 ```bash
-npm test            # 102 tests: proxy, MITM, rewrite, learn, detect, SSE, CLI, store
+npm test            # 105 tests: proxy, MITM, rewrite, learn, detect, SSE, CLI, store
 npm run typecheck
 ```
 

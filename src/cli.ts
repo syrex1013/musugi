@@ -4,16 +4,26 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { caCertPath } from "./certs.ts";
 import { detectEntities } from "./detect.ts";
 import type { Detected } from "./detect.ts";
 import { walkStrings } from "./jsonwalk.ts";
+import {
+  clearProxyRuntime,
+  museSettingsPath,
+  patchMuseSettings,
+  readProxyRuntime,
+  reclaimStaleProxyRuntime,
+  restoreMuseSettings,
+  writeProxyRuntime,
+  type MuseTransportPatch,
+} from "./muse.ts";
 import {
   CA_DIR,
   CONFIG_HOME,
   DEFAULT_PORT,
   DEFAULT_UPSTREAM,
   LOG_DIR,
+  PROXY_FILE,
   STATE_FILE,
 } from "./paths.ts";
 import { startProxy } from "./proxy.ts";
@@ -24,8 +34,9 @@ import {
   newEngagement,
   saveState,
 } from "./store.ts";
+import { banner, kv, style } from "./style.ts";
 import { terminologyPairs } from "./terminology.ts";
-import type { Engagement, Kind, Leak, Mapping, State } from "./types.ts";
+import type { Engagement, Kind, Mapping, State } from "./types.ts";
 import { mask, writeFilePrivate } from "./util.ts";
 
 const VERSION = readVersion();
@@ -105,6 +116,7 @@ const BOOLEAN_FLAG_OK: Record<string, true> = {
   "write-agents": true,
   user: true,
   activate: true,
+  "no-muse": true,
 };
 
 const RUN_FLAG_OK: Record<string, true> = {
@@ -117,6 +129,7 @@ const RUN_FLAG_OK: Record<string, true> = {
   debug: true,
   host: true,
   hosts: true,
+  "no-muse": true,
 };
 
 function parseArgv(argv: string[]): Args {
@@ -259,7 +272,101 @@ function debouncedSave(state: State): {
 }
 
 function printMapping(mapping: Mapping): void {
-  console.log(`${mapping.kind.padEnd(10)} ${mapping.real}  ->  ${mapping.fiction}`);
+  console.log(
+    `${style.muted(mapping.kind.padEnd(10))} ${style.real(mapping.real)}  ${style.muted("->")}  ${style.fiction(mapping.fiction)}`
+  );
+}
+
+function musePatchForProxy(opts: {
+  url: string;
+  port: number;
+  mitm: boolean;
+  caPath?: string;
+}): MuseTransportPatch {
+  if (opts.mitm) {
+    return {
+      proxy: `http://127.0.0.1:${opts.port}`,
+      caBundle: opts.caPath,
+    };
+  }
+  return { baseUrl: `${opts.url}/v1` };
+}
+
+/** Point Muse settings at this proxy so any terminal's `muse` uses it. */
+function attachMuseToProxy(opts: {
+  url: string;
+  port: number;
+  dashboardUrl: string;
+  mitm: boolean;
+  caPath?: string;
+  skip: boolean;
+}): { file: string; previous: MuseTransportPatch } | null {
+  museDetachDone = false;
+  reclaimStaleProxyRuntime();
+  if (opts.skip) {
+    writeProxyRuntime({
+      pid: process.pid,
+      port: opts.port,
+      url: opts.url,
+      dashboardUrl: opts.dashboardUrl,
+      mitm: opts.mitm,
+      muse: null,
+    });
+    return null;
+  }
+  const patched = patchMuseSettings(
+    musePatchForProxy({
+      url: opts.url,
+      port: opts.port,
+      mitm: opts.mitm,
+      caPath: opts.caPath,
+    })
+  );
+  writeProxyRuntime({
+    pid: process.pid,
+    port: opts.port,
+    url: opts.url,
+    dashboardUrl: opts.dashboardUrl,
+    mitm: opts.mitm,
+    muse: { file: patched.file, previous: patched.previous },
+  });
+  return { file: patched.file, previous: patched.previous };
+}
+
+let museDetachDone = false;
+
+function detachMuseFromProxy(): void {
+  if (museDetachDone) return;
+  museDetachDone = true;
+  const runtime = readProxyRuntime();
+  if (runtime?.muse) {
+    try {
+      restoreMuseSettings(runtime.muse.previous);
+    } catch (error) {
+      console.error(
+        style.err(`musugi: failed to restore Muse settings: ${String(error)}`)
+      );
+    }
+  }
+  clearProxyRuntime();
+}
+
+/**
+ * Wire Ctrl+C / SIGTERM to `onSignal` (must restore Muse, close, exit).
+ * `process.exit` also runs a sync Muse restore safety net.
+ */
+function armMuseRestoreOnExit(onSignal: () => void): void {
+  let stopping = false;
+  const handleSignal = (): void => {
+    if (stopping) return;
+    stopping = true;
+    onSignal();
+  };
+  process.on("SIGINT", handleSignal);
+  process.on("SIGTERM", handleSignal);
+  process.on("exit", () => {
+    detachMuseFromProxy();
+  });
 }
 
 function addScope(engagement: Engagement, domain: string): void {
@@ -305,6 +412,8 @@ function main(): void {
     case "setup":
       return cmdSetup(args);
     case "proxy":
+    case "ui":
+    case "dashboard":
       return cmdProxy(args);
     case "run":
       return cmdRun(args);
@@ -325,7 +434,7 @@ function main(): void {
       // through the proxy (same as `musugi run` with no arguments).
       return cmdRun(args);
     default:
-      console.error(`musugi: unknown command: ${command}`);
+      console.error(style.err(`musugi: unknown command: ${command}`));
       printUsage();
       process.exitCode = 1;
   }
@@ -362,19 +471,19 @@ function cmdInit(args: Args): void {
 
   saveState(state);
 
-  console.log(`musugi: engagement "${name}" is active`);
-  console.log(`  config: ${CONFIG_HOME}`);
-  console.log(`  org fiction: ${engagement.orgFiction}`);
+  console.log(banner(`engagement "${name}" is active`));
+  console.log(kv("config:", style.path(CONFIG_HOME)));
+  console.log(kv("org fiction:", style.fiction(engagement.orgFiction)));
   if (engagement.scope.length > 0) {
-    console.log(`  scope: ${engagement.scope.join(", ")}`);
+    console.log(kv("scope:", engagement.scope.join(", ")));
   }
 
   if (has(args, "cover")) {
     writeCoverStory(has(args, "write-agents"));
   }
   console.log("");
-  console.log("next: musugi setup --write   # point Muse at the proxy");
-  console.log("      musugi run -- exec \"...\"");
+  console.log(style.muted("next: musugi proxy   # any terminal `muse` uses it"));
+  console.log(style.muted('      musugi run -- exec "..."'));
 }
 
 function writeCoverStory(writeAgents: boolean): void {
@@ -527,12 +636,14 @@ function cmdList(args: Args): void {
     console.log("(no mappings)");
     return;
   }
-  console.log("KIND       REAL                          FICTION");
+  console.log(
+    style.muted("KIND       REAL                          FICTION")
+  );
   for (const mapping of [...mappings].sort((a, b) =>
     a.kind === b.kind ? a.real.localeCompare(b.real) : a.kind.localeCompare(b.kind)
   )) {
     console.log(
-      `${mapping.kind.padEnd(10)} ${mapping.real.padEnd(29)} ${mapping.fiction}`
+      `${style.muted(mapping.kind.padEnd(10))} ${style.real(mapping.real.padEnd(29))} ${style.fiction(mapping.fiction)}`
     );
   }
 }
@@ -546,25 +657,61 @@ function cmdStatus(args: Args): void {
     counts.set(mapping.kind, (counts.get(mapping.kind) ?? 0) + 1);
   }
   const ca = path.join(CA_DIR, "ca.pem");
+  const stale = reclaimStaleProxyRuntime();
+  const runtime = readProxyRuntime();
 
-  console.log(`config:       ${CONFIG_HOME}`);
-  console.log(`state:        ${STATE_FILE}`);
-  console.log(`active:       ${engagement.name}`);
-  console.log(`created:      ${engagement.createdAt}`);
-  console.log(`org fiction:  ${engagement.orgFiction}`);
+  console.log(kv("config:", style.path(CONFIG_HOME)));
+  console.log(kv("state:", style.path(STATE_FILE)));
+  console.log(kv("active:", style.bold(engagement.name)));
+  console.log(kv("created:", engagement.createdAt));
+  console.log(kv("org fiction:", style.fiction(engagement.orgFiction)));
   console.log(
-    `scope:        ${engagement.scope.length > 0 ? engagement.scope.join(", ") : "(all detected)"}`
+    kv(
+      "scope:",
+      engagement.scope.length > 0 ? engagement.scope.join(", ") : "(all detected)"
+    )
   );
   console.log(
-    `mappings:     ${engagement.mappings.length} (${[...counts.entries()]
-      .map(([kind, count]) => `${kind}=${count}`)
-      .join(", ") || "none"})`
+    kv(
+      "mappings:",
+      `${engagement.mappings.length} (${[...counts.entries()]
+        .map(([kind, count]) => `${kind}=${count}`)
+        .join(", ") || "none"})`
+    )
   );
   console.log(
-    `settings:     terminology=${state.settings.terminologyProfile} failClosed=${state.settings.failClosed ? "on" : "off"} autoDetect=${state.settings.autoDetect ? "on" : "off"} learn=${state.settings.learnEnabled ? "on" : "off"}`
+    kv(
+      "settings:",
+      `terminology=${state.settings.terminologyProfile} failClosed=${state.settings.failClosed ? "on" : "off"} autoDetect=${state.settings.autoDetect ? "on" : "off"} learn=${state.settings.learnEnabled ? "on" : "off"}`
+    )
   );
-  console.log(`ca:           ${fs.existsSync(ca) ? ca : "(not generated)"}`);
-  console.log(`logs:         ${LOG_DIR}`);
+  console.log(
+    kv("ca:", fs.existsSync(ca) ? style.path(ca) : style.muted("(not generated)"))
+  );
+  console.log(kv("logs:", style.path(LOG_DIR)));
+  if (runtime) {
+    console.log(
+      kv(
+        "proxy:",
+        style.ok(`live ${runtime.url}`) +
+          style.muted(` (dashboard ${runtime.dashboardUrl})`)
+      )
+    );
+    console.log(
+      kv(
+        "muse:",
+        runtime.muse
+          ? style.ok(`routed via ${runtime.muse.file}`)
+          : style.warn("not patched (--no-muse)")
+      )
+    );
+  } else if (stale) {
+    console.log(
+      kv("proxy:", style.warn(`cleared stale pid ${stale.pid}; Muse restored`))
+    );
+  } else {
+    console.log(kv("proxy:", style.muted(`idle (no ${PROXY_FILE})`)));
+  }
 }
 
 function cmdMap(args: Args): void {
@@ -612,14 +759,20 @@ function cmdTest(args: Args): void {
   const inbound = rewriter.inboundText(outbound);
   const leaks = rewriter.scanForLeaks(outbound);
 
-  console.log(`outbound: ${outbound}`);
-  console.log(`inbound:  ${inbound}`);
-  if (inbound !== text) console.log("note: inbound differs (terminology is one-way)");
+  console.log(`${style.label("outbound:")} ${style.fiction(outbound)}`);
+  console.log(`${style.label("inbound: ")} ${style.real(inbound)}`);
+  if (inbound !== text) {
+    console.log(style.muted("note:     inbound differs (terminology is one-way)"));
+  }
   if (leaks.length > 0) {
-    console.log(`leaks:    ${leaks.map((leak) => `${leak.kind}:${mask(leak.value)}`).join(", ")}`);
+    console.log(
+      `${style.label("leaks:   ")} ${style.err(
+        leaks.map((leak) => `${leak.kind}:${mask(leak.value)}`).join(", ")
+      )}`
+    );
     process.exitCode = 1;
   } else {
-    console.log("leaks:    none");
+    console.log(`${style.label("leaks:   ")} ${style.ok("none")}`);
   }
 }
 
@@ -1032,101 +1185,41 @@ function cmdSetup(args: Args): void {
   const snippet = {
     endpoint_transport: {
       base_url: baseUrl,
-      auth: "bearer",
     },
   };
-  console.log("Muse settings (`~/.config/muse/settings.json`):");
+  console.log(
+    style.heading(`Muse settings (${museSettingsPath()}):`)
+  );
   console.log(JSON.stringify(snippet, null, 2));
   console.log("");
-  console.log("Per-run equivalent:");
+  console.log(style.muted("Per-run equivalent:"));
   console.log(
-    `  muse exec -c 'endpoint_transport.base_url="${baseUrl}"' -c 'endpoint_transport.auth="bearer"' ...`
+    `  muse exec -c 'endpoint_transport.base_url="${baseUrl}"' ...`
   );
   console.log("");
-  console.log("Start the proxy first:");
+  console.log(style.muted("Preferred: start the proxy (auto-patches Muse):"));
   console.log(`  musugi proxy --port ${port}`);
   console.log("");
-  console.log("For harnesses without a base-URL override (MITM mode):");
+  console.log(style.muted("For harnesses without a base-URL override (MITM mode):"));
   console.log(JSON.stringify(
     {
       endpoint_transport: {
         proxy: `http://127.0.0.1:${port}`,
         ca_bundle: path.join(CA_DIR, "ca.pem"),
-        auth: "bearer",
       },
     },
     null,
     2
   ));
-  console.log("  (run `musugi proxy --mitm` to generate the CA)");
+  console.log(style.muted("  (run `musugi proxy --mitm` to generate the CA)"));
 
   if (has(args, "write")) {
-    const result = patchMuseSettings(port);
+    const result = patchMuseSettings({ baseUrl });
     console.log("");
-    console.log(`updated ${result.file}`);
-    console.log(`backup:  ${result.backup}`);
-    console.log("restart Muse for the change to take effect");
+    console.log(style.ok(`updated ${result.file}`));
+    console.log(kv("backup:", style.path(result.backup)));
+    console.log(style.muted("restart Muse for the change to take effect"));
   }
-}
-
-function museSettingsPath(): string {
-  const xdg = process.env.XDG_CONFIG_HOME;
-  if (xdg) return path.join(xdg, "muse", "settings.json");
-  return path.join(os.homedir(), ".config", "muse", "settings.json");
-}
-
-function patchMuseSettings(port: number): { file: string; backup: string } {
-  const file = museSettingsPath();
-  let settings: Record<string, unknown>;
-  let mode = 0o644;
-  if (fs.existsSync(file)) {
-    mode = fs.statSync(file).mode & 0o777;
-    try {
-      settings = JSON.parse(fs.readFileSync(file, "utf8")) as Record<
-        string,
-        unknown
-      >;
-    } catch (error) {
-      throw new Error(`cannot parse ${file}: ${String(error)}`);
-    }
-  } else {
-    settings = { schema_version: 1 };
-  }
-  if (
-    settings === null ||
-    typeof settings !== "object" ||
-    Array.isArray(settings)
-  ) {
-    throw new Error(`cannot patch ${file}: top-level JSON is not an object`);
-  }
-  if (Array.isArray(settings.endpoint_transport)) {
-    throw new Error(
-      `cannot patch ${file}: endpoint_transport is not an object; fix Muse settings manually`
-    );
-  }
-
-  const backup = `${file}.musugi-backup-${Date.now()}`;
-  if (fs.existsSync(file)) {
-    fs.copyFileSync(file, backup);
-    fs.chmodSync(backup, 0o600);
-  } else {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    writeFilePrivate(backup, `${JSON.stringify(settings, null, 2)}\n`);
-  }
-
-  const transport =
-    typeof settings.endpoint_transport === "object" &&
-    settings.endpoint_transport !== null
-      ? (settings.endpoint_transport as Record<string, unknown>)
-      : {};
-  transport.base_url = `http://127.0.0.1:${port}/v1`;
-  transport.auth = "bearer";
-  settings.endpoint_transport = transport;
-
-  const tmp = `${file}.musugi.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(settings, null, 2)}\n`, { mode });
-  fs.renameSync(tmp, file);
-  return { file, backup };
 }
 
 function cmdProxy(args: Args): void {
@@ -1135,6 +1228,7 @@ function cmdProxy(args: Args): void {
   const mitm = has(args, "mitm");
   const hosts = flagList(args, "host", "hosts");
   const bind = flag(args, "bind") ?? "127.0.0.1";
+  const skipMuse = has(args, "no-muse");
 
   const state = loadState();
   selectEngagement(state, args);
@@ -1150,28 +1244,52 @@ function cmdProxy(args: Args): void {
     interceptHosts: hosts.length > 0 ? hosts : undefined,
     debug: has(args, "debug"),
   }).then((running) => {
-    console.log(`musugi: proxy listening on ${running.url}`);
-    console.log(`  mode:     ${mitm ? "mitm" : "reverse"}`);
-    console.log(`  upstream: ${upstream}`);
-    console.log(`  state:    ${STATE_FILE}`);
+    const muse = attachMuseToProxy({
+      url: running.url,
+      port: running.port,
+      dashboardUrl: running.dashboardUrl,
+      mitm,
+      caPath: running.caPath,
+      skip: skipMuse,
+    });
+
+    console.log(banner(`proxy listening on ${style.ok(running.url)}`));
+    console.log(kv("dashboard:", style.path(running.dashboardUrl)));
+    console.log(kv("mode:", mitm ? style.warn("mitm") : "reverse"));
+    console.log(kv("upstream:", upstream));
+    console.log(kv("state:", style.path(STATE_FILE)));
     if (running.caPath) {
-      console.log(`  ca:       ${running.caPath}`);
+      console.log(kv("ca:", style.path(running.caPath)));
+    }
+    if (muse) {
       console.log(
-        "  configure endpoint_transport.proxy and endpoint_transport.ca_bundle"
+        kv("muse:", style.ok(`auto-routed (${muse.file})`))
+      );
+      console.log(
+        style.muted("  open `muse` in any terminal — traffic goes through musugi")
+      );
+      console.log(
+        style.muted("  Ctrl+C restores Muse settings and stops the proxy")
       );
     } else {
-      console.log(`  configure: endpoint_transport.base_url = "${running.url}/v1"`);
-      console.log(`             endpoint_transport.auth = "bearer"`);
+      console.log(kv("muse:", style.warn("skipped (--no-muse)")));
+      console.log(
+        kv(
+          "configure:",
+          mitm
+            ? "endpoint_transport.proxy + ca_bundle"
+            : `endpoint_transport.base_url = "${running.url}/v1"`
+        )
+      );
     }
 
-    const shutdown = (): void => {
+    armMuseRestoreOnExit(() => {
       flush();
+      detachMuseFromProxy();
       void running.close().then(() => process.exit(0));
-    };
-    process.on("SIGINT", shutdown);
-    process.on("SIGTERM", shutdown);
+    });
   }).catch((error) => {
-    console.error(`musugi: ${String(error)}`);
+    console.error(style.err(`musugi: ${String(error)}`));
     process.exitCode = 1;
   });
 }
@@ -1180,8 +1298,6 @@ function injectMuseConfig(args: string[], baseUrl: string): string[] {
   const inject = [
     "-c",
     `endpoint_transport.base_url="${baseUrl}"`,
-    "-c",
-    'endpoint_transport.auth="bearer"',
   ];
   if (args.length === 0) return inject;
   const first = args[0]!;
@@ -1211,25 +1327,56 @@ function cmdRun(args: Args): void {
   const { onChange, flush } = debouncedSave(state);
   const rewriter = makeRewriter(state, onChange);
 
+  const skipMuse = has(args, "no-muse");
   void startProxy({ port, upstream, rewriter }).then((running) => {
     const baseUrl = `${running.url}/v1`;
     const finalArgs = injectMuseConfig(museArgs, baseUrl);
-    console.log(`musugi: proxy on ${running.url}; launching muse`);
+    const muse = attachMuseToProxy({
+      url: running.url,
+      port: running.port,
+      dashboardUrl: running.dashboardUrl,
+      mitm: false,
+      skip: skipMuse,
+    });
+    console.log(
+      banner(
+        `proxy on ${style.ok(running.url)} ${style.muted(`(dashboard ${running.dashboardUrl})`)}; launching muse`
+      )
+    );
+    if (muse) {
+      console.log(
+        style.muted(
+          `muse settings patched — other terminals' \`muse\` also use this proxy`
+        )
+      );
+    }
     const child = spawn("muse", finalArgs, { stdio: "inherit" });
+    let finalized = false;
+    const finish = (code: number): void => {
+      if (finalized) return;
+      finalized = true;
+      flush();
+      detachMuseFromProxy();
+      void running.close().then(() => process.exit(code));
+    };
     child.on("error", (error) => {
-      console.error(`musugi: failed to launch muse: ${String(error)}`);
-      void running.close().then(() => process.exit(1));
+      console.error(style.err(`musugi: failed to launch muse: ${String(error)}`));
+      finish(1);
     });
     child.on("exit", (code, signal) => {
-      flush();
-      void running.close().then(() =>
-        process.exit(code ?? (signal ? 130 : 0))
-      );
+      finish(code ?? (signal ? 130 : 0));
     });
-    process.on("SIGINT", () => child.kill("SIGINT"));
-    process.on("SIGTERM", () => child.kill("SIGTERM"));
+    armMuseRestoreOnExit(() => {
+      // Restore Muse on Ctrl+C immediately, then stop child + proxy.
+      try {
+        child.kill("SIGINT");
+      } catch {
+        /* child may already be gone */
+      }
+      finish(130);
+    });
   }).catch((error) => {
-    console.error(`musugi: ${String(error)}`);
+    console.error(style.err(`musugi: ${String(error)}`));
     process.exitCode = 1;
   });
 }
@@ -1353,7 +1500,7 @@ function cmdHook(args: Args): void {
 }
 
 function printUsage(): void {
-  console.log(`musugi ${VERSION} — anonymizing proxy for AI agents on security engagements
+  console.log(`${style.heading(`musugi ${VERSION}`)} ${style.muted("— anonymizing proxy for AI agents on security engagements")}
 
 Usage: musugi <command> [options]
 
@@ -1363,7 +1510,7 @@ Usage: musugi <command> [options]
                              cloud, account, secret, rule)
   scope <add|remove|list>    manage in-scope domains
   list [--kind K] [--json]   show mappings
-  status                     show active engagement and paths
+  status                     show active engagement, proxy, and Muse route
   map <real> | --fiction X   look up a mapping
   test <text>                preview outbound and inbound rewriting
   verify [file...] [--show]  scan a report for unmapped or leaking values
@@ -1378,17 +1525,22 @@ Usage: musugi <command> [options]
   import <file> [--force] [--activate]
   reset --yes [--all]        delete the mapping store (and CA)
   setup [--write] [--port N] print or patch Muse endpoint configuration
-  proxy [--port N] [--upstream URL] [--mitm] [--host H] [--bind ADDR]
-                             run the local proxy
-                             (--host = MITM intercept host; --bind = listen addr)
-  run [--port N] -- <muse args...>
+  proxy|ui|dashboard [--port N] [--upstream URL] [--mitm] [--host H] [--bind ADDR] [--no-muse]
+                             run the local proxy (live dashboard at /__musugi)
+                             auto-patches Muse so any terminal \`muse\` uses it
+                             Ctrl+C / SIGTERM restores Muse settings
+                             (--no-muse skips the Muse settings patch)
+  run [--port N] [--no-muse] -- <muse args...>
                              start the proxy and launch Muse through it
+                             (also patches Muse for other terminals; Ctrl+C restores)
   hook <pre-tool-use|install|uninstall> [--user]
                              Claude Code tool-argument rewriting hook
   version | help
 
 Environment:
   MUSUGI_HOME   override the config directory (default ~/.config/musugi)
+  NO_COLOR      disable ANSI colors
+  FORCE_COLOR   force ANSI colors
 
 The proxy rewrites target domains, subdomains, IPs, emails, org names, paths,
 cloud identifiers, account IDs, and secrets to stable local fiction before the
@@ -1406,6 +1558,6 @@ try {
 } catch (error) {
   const message =
     error instanceof Error ? error.message : String(error);
-  console.error(`musugi: ${message}`);
+  console.error(style.err(`musugi: ${message}`));
   process.exitCode = 1;
 }

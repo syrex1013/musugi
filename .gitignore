@@ -6,4 +6,5 @@ dist/
 
 # Local tooling state and session transcripts: never published
 .commandcode/
+.omp/
 qwen-code-export-*.md

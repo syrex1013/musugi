@@ -80,3 +80,41 @@ test("setup --write --port=0 is refused", () => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /--port/);
 });
+
+test("setup --write patches Muse settings under XDG_CONFIG_HOME", () => {
+  const home = tempHome();
+  const xdg = tempHome();
+  const stdout = execFileSync("node", [CLI, "setup", "--write", "--port", "18080"], {
+    env: { ...process.env, MUSUGI_HOME: home, XDG_CONFIG_HOME: xdg, NO_COLOR: "1" },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  const museFile = path.join(xdg, "muse", "settings.json");
+  assert.ok(fs.existsSync(museFile), stdout);
+  const settings = JSON.parse(fs.readFileSync(museFile, "utf8")) as {
+    endpoint_transport: { base_url: string };
+  };
+  assert.equal(settings.endpoint_transport.base_url, "http://127.0.0.1:18080/v1");
+});
+
+test("test command emits colored fiction when FORCE_COLOR is set", () => {
+  const home = tempHome();
+  runCli(home, ["init", "demo", "--domain", "api.acme-corp.com"]);
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    MUSUGI_HOME: home,
+    FORCE_COLOR: "1",
+  };
+  delete env.NO_COLOR;
+  const stdout = execFileSync(
+    "node",
+    [CLI, "test", "visit api.acme-corp.com"],
+    {
+      env,
+      encoding: "utf8",
+      timeout: 30_000,
+    }
+  );
+  assert.match(stdout, /\u001b\[\d+m/);
+  assert.match(stdout, /outbound:/);
+});

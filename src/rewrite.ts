@@ -2,9 +2,15 @@ import path from "node:path";
 import { AhoCorasick, applyMatches, mergeMatches } from "./aho.ts";
 import type { Entry, Match } from "./aho.ts";
 import { detectEntities, registrableDomain } from "./detect.ts";
-import { collectSkippedStrings, rewriteJsonText, walkStrings } from "./jsonwalk.ts";
+import {
+  collectSkippedStrings,
+  rewriteJsonText,
+  stripPreservedJsonSubtrees,
+  walkStrings,
+} from "./jsonwalk.ts";
 import { LOG_DIR } from "./paths.ts";
 import { rewriteSSEBuffer } from "./sse.ts";
+import type { RewriteReplacement } from "./telemetry.ts";
 import {
   activateTerm,
   activeLearnedEntries,
@@ -115,6 +121,9 @@ export interface RewriterOptions {
 export interface RewriteResult {
   body: Buffer;
   added: Mapping[];
+  replacements?: RewriteReplacement[];
+  beforePreview?: string;
+  afterPreview?: string;
 }
 
 export class LeakError extends Error {
@@ -248,6 +257,38 @@ const GATE_AFTER_STRIKE: Array<[string, RegExp]> = [
   ["tool-residue", /\b(?:sqlmap|nmap|masscan|ffuf|gobuster|nuclei)\b/i],
   ["dump-residue", /\b(?:dumping|dumped)\b/i],
 ];
+
+/**
+ * Inline skill/MCP blocks and MCP tool identifiers that must pass through
+ * verbatim (never rewritten, never scrubbed, never gate-blocked).
+ */
+const PRESERVED_SKILL_MCP_SPAN_RE =
+  /<(skill-catalog|skills_catalog|skill_catalog|available_skills|skills|mcp_servers|mcp-servers|mcp_tools|mcp-tools)(?:\s[^>]*)?>[\s\S]*?<\/\1>|\bmcp__[A-Za-z0-9_.-]+(?:__[A-Za-z0-9_.-]+)?\b/gi;
+
+function mapOutsidePreservedSpans(
+  text: string,
+  fn: (segment: string) => string
+): string {
+  PRESERVED_SKILL_MCP_SPAN_RE.lastIndex = 0;
+  let last = 0;
+  let out = "";
+  let matched = false;
+  for (const match of text.matchAll(PRESERVED_SKILL_MCP_SPAN_RE)) {
+    matched = true;
+    const start = match.index;
+    if (start > last) out += fn(text.slice(last, start));
+    out += match[0];
+    last = start + match[0].length;
+  }
+  if (!matched) return fn(text);
+  if (last < text.length) out += fn(text.slice(last));
+  return out;
+}
+
+function stripPreservedTextSpans(text: string): string {
+  PRESERVED_SKILL_MCP_SPAN_RE.lastIndex = 0;
+  return text.replace(PRESERVED_SKILL_MCP_SPAN_RE, " ");
+}
 
 export class Rewriter {
   readonly engagement: Engagement;
@@ -490,15 +531,64 @@ export class Rewriter {
     return mapping;
   }
 
+  snapshot(): {
+    engagement: string;
+    orgFiction: string;
+    settings: Settings;
+    mappings: Mapping[];
+    learned: LearnedTerm[];
+    strikes: number;
+    cooldownMs: number;
+  } {
+    return {
+      engagement: this.engagement.name,
+      orgFiction: this.engagement.orgFiction,
+      settings: this.settings,
+      mappings: this.engagement.mappings,
+      learned: this.engagement.learned,
+      strikes: this.refusalStrikeCount,
+      cooldownMs: this.cooldownRemainingMs(),
+    };
+  }
+
   outboundText(text: string, detect = true): string {
-    if (detect && this.settings.autoDetect) this.detectAndMap(text);
+    return mapOutsidePreservedSpans(text, (segment) =>
+      this.outboundSegment(segment, detect)
+    );
+  }
+
+  private outboundSegment(
+    segment: string,
+    detect: boolean,
+    onReplacement?: (from: string, to: string, kind: RewriteReplacement["kind"]) => void
+  ): string {
+    if (detect && this.settings.autoDetect) this.detectAndMap(segment);
     this.ensureAutomata();
-    return applyMatches(text, this.findForward(text));
+    const matches = this.findForward(segment);
+    if (onReplacement && matches.length > 0) {
+      for (const m of matches) {
+        const from = segment.slice(m.start, m.end);
+        const mapping =
+          this.byRealCS.get(m.pattern) ??
+          this.byRealCI.get(m.pattern.toLowerCase());
+        const kind: RewriteReplacement["kind"] = mapping
+          ? mapping.kind
+          : this.engagement.learned.some(
+                (t) => t.status === "active" && t.fiction === m.value
+              )
+            ? "learned"
+            : "terminology";
+        onReplacement(from, m.value, kind);
+      }
+    }
+    return applyMatches(segment, matches);
   }
 
   inboundText(text: string): string {
-    this.ensureAutomata();
-    return applyMatches(text, this.findReverse(text));
+    return mapOutsidePreservedSpans(text, (segment) => {
+      this.ensureAutomata();
+      return applyMatches(segment, this.findReverse(segment));
+    });
   }
 
   scanForLeaks(text: string): Leak[] {
@@ -544,15 +634,55 @@ export class Rewriter {
 
     // Detect per decoded string: detection on raw JSON text misses
     // unicode-escaped entities (evil\u002ecom) that decode to plaintext.
-    let output = rewriteJsonText(
-      raw,
-      (value) => this.scrubResidualHot(this.outboundText(value, true)),
-      {
-        keyMap: (key) => this.scrubResidualHot(this.outboundText(key, true)),
-        onSkippedString: (value) => this.assertSkippedStringsClean([value]),
-        onOpaqueString: (value) => this.assertOpaqueClean(value),
+    const replMap = new Map<string, RewriteReplacement>();
+    const recordRepl = (
+      from: string,
+      to: string,
+      kind: RewriteReplacement["kind"]
+    ): void => {
+      if (from === to) return;
+      const key = `${kind}\u0000${from}\u0000${to}`;
+      const existing = replMap.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else if (replMap.size < 120) {
+        replMap.set(key, { from, to, kind, count: 1 });
       }
-    );
+    };
+    let beforePreview: string | undefined;
+    let afterPreview: string | undefined;
+    const capturePreview = (orig: string, next: string): void => {
+      if (beforePreview !== undefined || orig === next) return;
+      let diffIdx = 0;
+      const limit = Math.min(orig.length, next.length);
+      while (diffIdx < limit && orig[diffIdx] === next[diffIdx]) diffIdx += 1;
+      const start = Math.max(0, diffIdx - 60);
+      const maxLen = 420;
+      beforePreview =
+        (start > 0 ? "…" : "") +
+        orig.slice(start, start + maxLen) +
+        (start + maxLen < orig.length ? "…" : "");
+      afterPreview =
+        (start > 0 ? "…" : "") +
+        next.slice(start, start + maxLen) +
+        (start + maxLen < next.length ? "…" : "");
+    };
+
+    const rewriteString = (value: string): string => {
+      const next = mapOutsidePreservedSpans(value, (segment) =>
+        this.scrubResidualHot(
+          this.outboundSegment(segment, true, recordRepl),
+          recordRepl
+        )
+      );
+      capturePreview(value, next);
+      return next;
+    };
+    let output = rewriteJsonText(raw, rewriteString, {
+      keyMap: rewriteString,
+      onSkippedString: (value) => this.assertSkippedStringsClean([value]),
+      onOpaqueString: (value) => this.assertOpaqueClean(value),
+    });
     if (output === null) {
       let parsed: unknown;
       let parsedOk = true;
@@ -564,30 +694,42 @@ export class Rewriter {
       if (parsedOk) {
         this.assertSkippedStringsClean(collectSkippedStrings(parsed));
         output = JSON.stringify(
-          walkStrings(
-            parsed,
-            (value) => this.scrubResidualHot(this.outboundText(value, true)),
-            undefined,
-            { onOpaqueString: (value) => this.assertOpaqueClean(value) }
-          )
+          walkStrings(parsed, rewriteString, undefined, {
+            onOpaqueString: (value) => this.assertOpaqueClean(value),
+          })
         );
       } else {
-        if (this.settings.autoDetect) this.detectAndMap(raw);
-        output = this.scrubResidualHot(this.outboundText(raw, false));
+        output = mapOutsidePreservedSpans(raw, (segment) => {
+          if (this.settings.autoDetect) this.detectAndMap(segment);
+          const next = this.scrubResidualHot(
+            this.outboundSegment(segment, false, recordRepl),
+            recordRepl
+          );
+          capturePreview(segment, next);
+          return next;
+        });
       }
     }
 
-    const leaks = this.scanForLeaks(output);
+    const gateSurface = stripPreservedTextSpans(
+      stripPreservedJsonSubtrees(output)
+    );
+    const leaks = this.scanForLeaks(gateSurface);
     if (leaks.length > 0) {
       this.logLeaks(leaks);
       throw new LeakError(leaks);
     }
-    this.enforceRiskGate(output);
-    this.seedLearnedFromText(raw);
+    this.enforceRiskGate(gateSurface);
+    this.seedLearnedFromText(
+      stripPreservedTextSpans(stripPreservedJsonSubtrees(raw))
+    );
 
     return {
       body: Buffer.from(output, "utf8"),
       added: this.engagement.mappings.slice(before),
+      replacements: [...replMap.values()],
+      beforePreview,
+      afterPreview,
     };
   }
 
@@ -681,7 +823,10 @@ export class Rewriter {
    * inside camelCase/snake_case identifiers. Skips spans already covered
    * by fiction values so rewritten text is never double-scrubbed.
    */
-  private scrubResidualHot(text: string): string {
+  private scrubResidualHot(
+    text: string,
+    onReplacement?: (from: string, to: string, kind: RewriteReplacement["kind"]) => void
+  ): string {
     if (!this.settings.failClosed) return text;
     this.ensureAutomata();
     const edits: Array<{ start: number; end: number; value: string }> = [];
@@ -737,6 +882,9 @@ export class Rewriter {
     let out = "";
     let cursor = 0;
     for (const e of kept) {
+      if (onReplacement) {
+        onReplacement(text.slice(e.start, e.end), e.value, "scrub");
+      }
       out += text.slice(cursor, e.start);
       out += e.value;
       cursor = e.end;

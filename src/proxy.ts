@@ -9,11 +9,17 @@ import type { Duplex, Readable } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import { caCertPath, ensureLeaf } from "./certs.ts";
+import { renderDashboardHtml } from "./dashboard.ts";
 import { looksLikeRefusal } from "./learn.ts";
 import { LOG_DIR } from "./paths.ts";
 import { CooldownError, LeakError, RiskGateError } from "./rewrite.ts";
 import type { Rewriter } from "./rewrite.ts";
 import { SSEStreamRewriter } from "./sse.ts";
+import {
+  ProxyTelemetry,
+  summarizeAddedMappings,
+  type RewriteReplacement,
+} from "./telemetry.ts";
 import { appendJsonPrivate, nowIso } from "./util.ts";
 
 const MAX_BODY = 64 * 1024 * 1024;
@@ -75,35 +81,52 @@ export interface ProxyOptions {
   mitm?: boolean;
   interceptHosts?: string[];
   debug?: boolean;
+  telemetry?: ProxyTelemetry;
 }
 
 export interface RunningProxy {
   port: number;
   url: string;
+  dashboardUrl: string;
+  telemetry: ProxyTelemetry;
   caPath?: string;
   close: () => Promise<void>;
 }
 
 export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
-  if (options.mitm) return startMitmProxy(options);
-  return startReverseProxy(options);
+  const withTelemetry: ProxyOptions & { telemetry: ProxyTelemetry } = {
+    ...options,
+    telemetry: options.telemetry ?? new ProxyTelemetry(),
+  };
+  if (withTelemetry.mitm) return startMitmProxy(withTelemetry);
+  return startReverseProxy(withTelemetry);
 }
 
-async function startReverseProxy(options: ProxyOptions): Promise<RunningProxy> {
+async function startReverseProxy(
+  options: ProxyOptions & { telemetry: ProxyTelemetry }
+): Promise<RunningProxy> {
   const server = http.createServer((req, res) => {
     void handleRequest(req, res, options, options.upstream).catch((error) => {
       fail(res, 500, "proxy failure", error);
     });
   });
   const port = await listen(server, options.port, options.bind ?? "127.0.0.1");
+  const url = `http://127.0.0.1:${port}`;
   return {
     port,
-    url: `http://127.0.0.1:${port}`,
-    close: () => closeServer(server),
+    url,
+    dashboardUrl: `${url}/__musugi`,
+    telemetry: options.telemetry,
+    close: () => {
+      options.telemetry.closeAll();
+      return closeServer(server);
+    },
   };
 }
 
-async function startMitmProxy(options: ProxyOptions): Promise<RunningProxy> {
+async function startMitmProxy(
+  options: ProxyOptions & { telemetry: ProxyTelemetry }
+): Promise<RunningProxy> {
   const intercept = new Set(
     (options.interceptHosts ?? ["api.meta.ai"]).map((host) => host.toLowerCase().replace(/\.$/, ""))
   );
@@ -139,7 +162,12 @@ async function startMitmProxy(options: ProxyOptions): Promise<RunningProxy> {
   });
 
   const tlsSockets = new Set<tls.TLSSocket>();
-  const server = http.createServer();
+  const server = http.createServer((req, res) => {
+    const pathOnly = (req.url ?? "/").split("?")[0] ?? "/";
+    if (handleDashboardRoute(req, res, pathOnly, options)) return;
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "use CONNECT or visit /__musugi" } }));
+  });
   server.on("connect", (req, clientSocket, head) => {
     const parsed = parseConnectTarget(req.url ?? "");
     if (!parsed) {
@@ -193,31 +221,93 @@ async function startMitmProxy(options: ProxyOptions): Promise<RunningProxy> {
   });
 
   const port = await listen(server, options.port, options.bind ?? "127.0.0.1");
+  const url = `http://127.0.0.1:${port}`;
   return {
     port,
-    url: `http://127.0.0.1:${port}`,
+    url,
+    dashboardUrl: `${url}/__musugi`,
+    telemetry: options.telemetry,
     caPath,
     close: async () => {
+      options.telemetry.closeAll();
       for (const socket of tlsSockets) socket.destroy();
       await closeServer(server);
     },
   };
 }
 
+function handleDashboardRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathOnly: string,
+  options: ProxyOptions & { telemetry: ProxyTelemetry }
+): boolean {
+  if (pathOnly === "/__musugi/health" && req.method === "GET") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        proxy: "musugi",
+        strikes: options.rewriter.refusalStrikeCount,
+        cooldownMs: options.rewriter.cooldownRemainingMs(),
+      })
+    );
+    return true;
+  }
+  if ((pathOnly === "/__musugi" || pathOnly === "/__musugi/") && req.method === "GET") {
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+    });
+    res.end(renderDashboardHtml());
+    return true;
+  }
+  if (pathOnly === "/__musugi/api/state" && req.method === "GET") {
+    const snap = options.rewriter.snapshot();
+    res.writeHead(200, {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+    });
+    res.end(
+      JSON.stringify({
+        stats: options.telemetry.stats(),
+        meta: {
+          engagement: snap.engagement,
+          orgFiction: snap.orgFiction,
+          settings: snap.settings,
+          strikes: snap.strikes,
+          cooldownMs: snap.cooldownMs,
+        },
+        mappings: snap.mappings,
+        learned: snap.learned,
+        events: options.telemetry.recentEvents(),
+      })
+    );
+    return true;
+  }
+  if (pathOnly === "/__musugi/api/events" && req.method === "GET") {
+    options.telemetry.subscribe(res);
+    return true;
+  }
+  if (pathOnly === "/__musugi/api/clear" && req.method === "POST") {
+    options.telemetry.clearEvents();
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return true;
+  }
+  return false;
+}
+
 async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  options: ProxyOptions,
+  options: ProxyOptions & { telemetry: ProxyTelemetry },
   upstreamBase: string
 ): Promise<void> {
   const started = Date.now();
   const pathOnly = (req.url ?? "/").split("?")[0] ?? "/";
 
-  if (pathOnly === "/__musugi/health" && req.method === "GET") {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, proxy: "musugi", strikes: options.rewriter.refusalStrikeCount, cooldownMs: options.rewriter.cooldownRemainingMs() }));
-    return;
-  }
+  if (handleDashboardRoute(req, res, pathOnly, options)) return;
 
   const chunks: Buffer[] = [];
   let size = 0;
@@ -254,12 +344,33 @@ async function handleRequest(
   const contentType = String(req.headers["content-type"] ?? "");
   let rewrittenBody: Buffer;
   let added = 0;
+  let addedMappings: Array<{ kind: import("./types.ts").Kind; real: string; fiction: string }> = [];
+  let replacements: RewriteReplacement[] = [];
+  let beforePreview: string | undefined;
+  let afterPreview: string | undefined;
   try {
     const result = options.rewriter.rewriteRequestBody(rawBody, contentType);
     rewrittenBody = result.body;
     added = result.added.length;
+    addedMappings = summarizeAddedMappings(result.added);
+    replacements = result.replacements ?? [];
+    beforePreview = result.beforePreview;
+    afterPreview = result.afterPreview;
   } catch (error) {
     if (error instanceof CooldownError) {
+      options.telemetry.record({
+        method: req.method ?? "GET",
+        path: pathOnly,
+        status: 429,
+        outcome: "blocked_cooldown",
+        ms: Date.now() - started,
+        stream: false,
+        reqBytes: rawBody.length,
+        resBytes: 0,
+        addedMappings: [],
+        replacements: [],
+        blockReason: `AUP cooldown active (${Math.ceil(error.retryAfterMs / 1000)}s remaining)`,
+      });
       logProxy({
         event: "cooldown_refused",
         method: req.method,
@@ -283,6 +394,20 @@ async function handleRequest(
       return;
     }
     if (error instanceof RiskGateError) {
+      options.telemetry.record({
+        method: req.method ?? "GET",
+        path: pathOnly,
+        status: 400,
+        outcome: "blocked_riskgate",
+        ms: Date.now() - started,
+        stream: false,
+        reqBytes: rawBody.length,
+        resBytes: 0,
+        addedMappings: [],
+        replacements: [],
+        blockReason: "Residual policy-triggering content refused by local risk gate",
+        patterns: error.patterns,
+      });
       logProxy({
         event: "riskgate_refused",
         method: req.method,
@@ -303,6 +428,20 @@ async function handleRequest(
       return;
     }
     if (error instanceof LeakError) {
+      options.telemetry.record({
+        method: req.method ?? "GET",
+        path: pathOnly,
+        status: 400,
+        outcome: "blocked_leak",
+        ms: Date.now() - started,
+        stream: false,
+        reqBytes: rawBody.length,
+        resBytes: 0,
+        addedMappings: [],
+        replacements: [],
+        blockReason: "Mapped target data survived outbound rewriting",
+        leaks: error.leaks,
+      });
       logProxy({
         event: "leak_refused",
         method: req.method,
@@ -507,6 +646,25 @@ async function handleRequest(
             rewrittenBody,
             probeBuf
           );
+          options.telemetry.record({
+            method: req.method ?? "GET",
+            path: pathOnly,
+            status: upstreamRes.statusCode ?? 502,
+            outcome: error
+              ? "upstream_error"
+              : replacements.length > 0 || addedMappings.length > 0
+                ? "rewritten"
+                : "passthrough",
+            ms: Date.now() - started,
+            stream: true,
+            reqBytes: rawBody.length,
+            resBytes: outputBytes,
+            addedMappings,
+            replacements,
+            beforePreview,
+            afterPreview,
+            ...(error ? { blockReason: String(error) } : {}),
+          });
           logProxy({
             event: error ? "stream_error" : "request",
             method: req.method,
@@ -608,6 +766,23 @@ async function handleRequest(
         outputHeaders["content-length"] = String(output.length);
         res.writeHead(upstreamRes.statusCode ?? 502, outputHeaders);
         res.end(output);
+        options.telemetry.record({
+          method: req.method ?? "GET",
+          path: pathOnly,
+          status: upstreamRes.statusCode ?? 502,
+          outcome:
+            replacements.length > 0 || addedMappings.length > 0
+              ? "rewritten"
+              : "passthrough",
+          ms: Date.now() - started,
+          stream: false,
+          reqBytes: rawBody.length,
+          resBytes: output.length,
+          addedMappings,
+          replacements,
+          beforePreview,
+          afterPreview,
+        });
         logProxy({
           event: "request",
           method: req.method,
@@ -633,6 +808,19 @@ async function handleRequest(
     } else {
       res.destroy();
     }
+    options.telemetry.record({
+      method: req.method ?? "GET",
+      path: pathOnly,
+      status: 502,
+      outcome: "upstream_error",
+      ms: Date.now() - started,
+      stream: false,
+      reqBytes: rawBody.length,
+      resBytes: 0,
+      addedMappings,
+      replacements,
+      blockReason: String(error),
+    });
     logProxy({
       event: "upstream_error",
       method: req.method,

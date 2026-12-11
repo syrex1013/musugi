@@ -19,5 +19,8 @@
     "typescript": "^5.7.0"
   },
   "license": "Apache-2.0",
-  "private": true
+  "private": true,
+  "dependencies": {
+    "picocolors": "^1.1.1"
+  }
 }

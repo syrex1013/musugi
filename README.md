@@ -53,10 +53,12 @@ across streamed deltas.
 ## Quick start
 
 Requires Node ≥ 23.6. MITM mode additionally shells out to `openssl`
-(already present on macOS/Linux dev machines). No runtime dependencies.
+(already present on macOS/Linux dev machines). Runtime dep: `picocolors`
+for CLI formatting (honors `NO_COLOR` / `FORCE_COLOR`).
 
 ```bash
 git clone <this-repo> musugi && cd musugi
+npm install
 npm link   # once: puts `musugi` on PATH (or keep using node src/cli.ts)
 
 # Zero-config: no engagement, no setup required. Terminology rewriting,
@@ -71,9 +73,12 @@ musugi
 # Same, with a prompt:
 musugi run -- exec "review the staging API"
 
-# Or point Muse at a long-running proxy (separate terminal):
-node src/cli.ts setup --write   # once: patches ~/.config/muse/settings.json
-node src/cli.ts proxy --port 18080
+# Long-running proxy: auto-patches Muse settings so `muse` in any other
+# terminal/window uses musugi. Ctrl+C (or SIGTERM) restores Muse settings
+# and stops the proxy.
+musugi proxy --port 18080
+# optional manual patch without starting the proxy:
+musugi setup --write
 ```
 
 Named engagements are optional organizers, not prerequisites:
@@ -104,8 +109,8 @@ node src/cli.ts setup   # prints the endpoint_transport.proxy / ca_bundle snippe
 | `settings [--fail-closed on\|off] …` | Show or change rewriter settings |
 | `export` / `import <file>` | Move an engagement between machines |
 | `setup [--write] [--port N]` | Print or patch Muse endpoint configuration |
-| `proxy [--mitm] [--host H] [--port N] [--upstream URL]` | Run the proxy |
-| `run [--port N] -- <muse args…>` | Start proxy and launch Muse through it |
+| `proxy` / `ui` / `dashboard` `[--mitm] [--host H] [--port N] [--upstream URL] [--no-muse]` | Run the proxy (live rewrite dashboard at `/__musugi`); auto-routes Muse in every terminal unless `--no-muse`; Ctrl+C restores Muse settings |
+| `run [--port N] [--no-muse] -- <muse args…>` | Start proxy and launch Muse through it (also patches Muse for other terminals; Ctrl+C restores) |
 | `hook pre-tool-use\|install\|uninstall` | Claude Code tool-argument rewriting hook |
 | `reset --yes [--all]` | Delete the mapping store (and, with `--all`, the local CA) |
 
@@ -150,13 +155,15 @@ are recorded even with learning disabled so the breaker always protects.
 ## Development
 
 ```bash
-npm test            # 105 tests: proxy, MITM, rewrite, learn, detect, SSE, CLI, store
+npm test            # proxy, MITM, rewrite, learn, detect, SSE, CLI, muse, store
 npm run typecheck
 ```
 
-State, CA material, and logs stay under `MUSUGI_HOME` (`~/.config/musugi`
-by default); engagement files contain your real mappings — treat exports
-as sensitive.
+State, CA material, logs, and live proxy runtime stay under `MUSUGI_HOME`
+(`~/.config/musugi` by default). While `musugi proxy` / `musugi run` is
+up, Muse's `endpoint_transport` is patched to the local proxy; Ctrl+C /
+SIGTERM restores the previous Muse settings. Engagement files contain
+your real mappings — treat exports as sensitive.
 
 ## License
 

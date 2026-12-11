@@ -206,6 +206,37 @@ test("proxy health endpoint answers locally", async () => {
   }
 });
 
+test("proxy dashboard serves live stats and rewrite inspector", async () => {
+  const proxy = await startProxy({
+    port: 0,
+    upstream: "http://127.0.0.1:1",
+    rewriter: makeRewriter(),
+  });
+  try {
+    const page = await fetch(`${proxy.url}/__musugi`);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-type") ?? "", /text\/html/);
+    const html = await page.text();
+    assert.match(html, /Live rewrites/);
+    assert.match(html, /Rewrite details/);
+    assert.match(html, /__musugi\/api\/state/);
+    assert.match(html, /__musugi\/api\/events/);
+
+    const state = await fetch(`${proxy.url}/__musugi/api/state`);
+    assert.equal(state.status, 200);
+    const body = (await state.json()) as {
+      stats?: { totalRequests?: number };
+      events?: unknown[];
+      meta?: { engagement?: string };
+    };
+    assert.equal(body.stats?.totalRequests, 0);
+    assert.ok(Array.isArray(body.events));
+    assert.equal(body.meta?.engagement, "test");
+  } finally {
+    await proxy.close();
+  }
+});
+
 test("proxy rejects protocol-relative request URLs", async () => {
   const proxy = await startProxy({
     port: 0,

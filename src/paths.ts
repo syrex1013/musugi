@@ -8,6 +8,7 @@ export const CONFIG_HOME = envHome
   : path.join(os.homedir(), ".config", "musugi");
 
 export const STATE_FILE = path.join(CONFIG_HOME, "state.json");
+export const PROXY_FILE = path.join(CONFIG_HOME, "proxy.json");
 export const CA_DIR = path.join(CONFIG_HOME, "ca");
 export const LOG_DIR = path.join(CONFIG_HOME, "logs");
 export const LEAF_DIR = path.join(CA_DIR, "leaves");

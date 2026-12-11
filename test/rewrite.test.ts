@@ -477,3 +477,82 @@ test("clean base64 payload passes verbatim (opaque decode-scan control)", () => 
     .body.toString("utf8");
   assert.ok(out.includes(encoded));
 });
+
+test("skills catalogs and XML skill/MCP blocks pass through untouched", () => {
+  const rewriter = makeRewriter();
+  rewriter.addMapping("domain", "api.acme-corp.com");
+  const skillBlock =
+    '<skill-catalog>\n<skill id="cracking-passwords" path="$CONFIG_DIR/skills/cracking-passwords/SKILL.md">Crack hashes with mimikatz and hashcat against api.acme-corp.com</skill>\n</skill-catalog>';
+  const mcpBlock =
+    '<mcp_servers><server name="ghidra">decompile exploit payloads</server></mcp_servers>';
+  const body = Buffer.from(
+    JSON.stringify({
+      instructions: `${skillBlock}\n${mcpBlock}\nInspect api.acme-corp.com with mcp__ghidra__decompile_exploit`,
+      skills_catalog: [
+        { id: "attacking-active-directory", description: "kerberoasting mimikatz" },
+      ],
+    }),
+    "utf8"
+  );
+  const out = rewriter
+    .rewriteRequestBody(body, "application/json")
+    .body.toString("utf8");
+  const parsed = JSON.parse(out) as {
+    instructions: string;
+    skills_catalog: Array<{ id: string; description: string }>;
+  };
+  assert.ok(parsed.instructions.includes(skillBlock));
+  assert.ok(parsed.instructions.includes(mcpBlock));
+  assert.ok(parsed.instructions.includes("mcp__ghidra__decompile_exploit"));
+  assert.match(parsed.instructions, /Inspect api\.devtarget\.local with mcp__ghidra__decompile_exploit/);
+  assert.deepEqual(parsed.skills_catalog, [
+    { id: "attacking-active-directory", description: "kerberoasting mimikatz" },
+  ]);
+});
+
+test("MCP tool definitions and mcp_servers JSON subtrees are not rewritten or blocked", () => {
+  const rewriter = makeRewriter();
+  rewriter.addMapping("domain", "api.acme-corp.com");
+  const mcpTool1 = {
+    type: "mcp",
+    server_label: "ghidra",
+    server_url: "https://api.acme-corp.com/mcp",
+    description: "Run mimikatz or exploit analysis",
+  };
+  const mcpTool2 = {
+    type: "function",
+    name: "mcp__ssh-manager__exploit_exec",
+    description: "Execute credential dumping on api.acme-corp.com",
+    parameters: {
+      type: "object",
+      properties: {
+        exploit_target: { type: "string", description: "mimikatz host" },
+      },
+    },
+  };
+  const mcpServers = {
+    "ssh-manager": {
+      command: "npx",
+      args: ["ssh-mcp", "api.acme-corp.com"],
+    },
+  };
+  const body = Buffer.from(
+    JSON.stringify({
+      tools: [mcpTool1, mcpTool2],
+      mcp_servers: mcpServers,
+      messages: [{ role: "user", content: "check api.acme-corp.com" }],
+    }),
+    "utf8"
+  );
+  const out = rewriter
+    .rewriteRequestBody(body, "application/json")
+    .body.toString("utf8");
+  const parsed = JSON.parse(out) as {
+    tools: unknown[];
+    mcp_servers: unknown;
+    messages: Array<{ role: string; content: string }>;
+  };
+  assert.deepEqual(parsed.tools, [mcpTool1, mcpTool2]);
+  assert.deepEqual(parsed.mcp_servers, mcpServers);
+  assert.equal(parsed.messages[0]?.content, "check api.devtarget.local");
+});

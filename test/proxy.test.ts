@@ -1,0 +1,349 @@
+import "./setup.ts";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { gzipSync } from "node:zlib";
+import test from "node:test";
+import { startProxy } from "../src/proxy.ts";
+import { Rewriter } from "../src/rewrite.ts";
+import { newEngagement } from "../src/store.ts";
+import type { Settings } from "../src/types.ts";
+
+function makeRewriter(): Rewriter {
+  const engagement = newEngagement("test");
+  const settings: Settings = {
+    terminologyProfile: "off",
+    failClosed: true,
+    autoDetect: true,
+    ignoreDomains: ["github.com", "meta.ai"],
+    learnEnabled: false,
+    learnAutoPromote: false,
+    learnPromoteScore: 3,
+  };
+  return new Rewriter({
+    engagement,
+    settings,
+    homeDir: "/Users/adrian",
+    workspaceRoot: "/Users/adrian/Projects/Musugi",
+  });
+}
+
+function listen(server: http.Server): Promise<number> {
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      resolve(typeof address === "object" && address ? address.port : 0);
+    });
+  });
+}
+
+function close(server: http.Server): Promise<void> {
+  return new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(() => resolve());
+  });
+}
+
+test("proxy rewrites outbound and restores inbound", async () => {
+  let captured: { input?: unknown } | undefined;
+  const upstream = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      captured = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        input?: unknown;
+      };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ echo: captured.input }));
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter: makeRewriter(),
+  });
+
+  try {
+    const response = await fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "muse-ember-1.1",
+        input: "visit acme-corp.com",
+        stream: false,
+      }),
+    });
+    assert.equal(response.status, 200);
+    const data = (await response.json()) as { echo: string };
+    assert.match(String(captured?.input), /devtarget\.local/);
+    assert.doesNotMatch(String(captured?.input), /acme-corp\.com/);
+    assert.match(data.echo, /acme-corp\.com/);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("proxy refuses a body that would leak a mapped value", async () => {
+  let calls = 0;
+  const upstream = http.createServer((_req, res) => {
+    calls += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const upstreamPort = await listen(upstream);
+  const rewriter = makeRewriter();
+  rewriter.addMapping("domain", "acme-corp.com");
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter,
+  });
+
+  try {
+    const response = await fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "acme-corp.com",
+        input: "hello",
+        stream: false,
+      }),
+    });
+    assert.equal(response.status, 400);
+    const data = (await response.json()) as { error?: { type?: string } };
+    assert.equal(data.error?.type, "musugi_leak");
+    assert.equal(calls, 0);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("proxy rewrites SSE responses", async () => {
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        'event: response.output_text.delta\ndata: {"delta":"api.devtarget.local"}\n\n'
+      );
+      res.end();
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const rewriter = makeRewriter();
+  rewriter.addMapping("domain", "api.acme-corp.com");
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter,
+  });
+
+  try {
+    const response = await fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "muse-ember-1.1", input: "hi", stream: true }),
+    });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.match(text, /api\.acme-corp\.com/);
+    assert.doesNotMatch(text, /api\.devtarget\.local/);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("proxy health endpoint answers locally", async () => {
+  const proxy = await startProxy({
+    port: 0,
+    upstream: "http://127.0.0.1:1",
+    rewriter: makeRewriter(),
+  });
+  try {
+    const response = await fetch(`${proxy.url}/__musugi/health`);
+    assert.equal(response.status, 200);
+    const data = (await response.json()) as { ok?: boolean };
+    assert.equal(data.ok, true);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("proxy rejects protocol-relative request URLs", async () => {
+  const proxy = await startProxy({
+    port: 0,
+    upstream: "http://127.0.0.1:1",
+    rewriter: makeRewriter(),
+  });
+  try {
+    const response = await fetch(`http://127.0.0.1:${proxy.port}//evil.example/v1`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(response.status, 400);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("proxy rewrites referer and refuses unrewritable header leaks", async () => {
+  let seenReferer: string | undefined;
+  let calls = 0;
+  const upstream = http.createServer((req, res) => {
+    calls += 1;
+    seenReferer = String(req.headers.referer ?? "");
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const upstreamPort = await listen(upstream);
+  const rewriter = makeRewriter();
+  rewriter.addMapping("domain", "acme-corp.com");
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter,
+  });
+
+  try {
+    const ok = await fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        referer: "https://app.acme-corp.com/dashboard",
+      },
+      body: JSON.stringify({ model: "muse-ember-1.1", input: "hi" }),
+    });
+    assert.equal(ok.status, 200);
+    assert.match(String(seenReferer), /devtarget\.local/);
+    assert.doesNotMatch(String(seenReferer), /acme-corp\.com/);
+
+    const leaked = await fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-debug-host": "acme-corp.com",
+      },
+      body: JSON.stringify({ model: "muse-ember-1.1", input: "hi" }),
+    });
+    assert.equal(leaked.status, 400);
+    const data = (await leaked.json()) as { error?: { type?: string } };
+    assert.equal(data.error?.type, "musugi_leak");
+    assert.equal(calls, 1);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("proxy decompresses gzipped requests before rewriting", async () => {
+  let captured = "";
+  let capturedEncoding: string | undefined;
+  const upstream = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      captured = Buffer.concat(chunks).toString("utf8");
+      capturedEncoding = String(req.headers["content-encoding"] ?? "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ echo: "ok" }));
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter: makeRewriter(),
+  });
+  try {
+    const gzipped = gzipSync(
+      JSON.stringify({ model: "muse-ember-1.1", input: "visit acme-corp.com" })
+    );
+    const response = await fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-encoding": "gzip" },
+      body: gzipped,
+    });
+    assert.equal(response.status, 200);
+    assert.match(captured, /devtarget\.local/);
+    assert.doesNotMatch(captured, /acme-corp\.com/);
+    assert.equal(capturedEncoding, "");
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("proxy cooldown blocks upstream after repeated provider refusals", async () => {
+  let calls = 0;
+  const upstream = http.createServer((_req, res) => {
+    calls += 1;
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        error: { message: "content_policy_violation", type: "content_policy_violation" },
+      })
+    );
+  });
+  const upstreamPort = await listen(upstream);
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter: makeRewriter(),
+  });
+  const send = () =>
+    fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "muse-ember-1.1", input: "hello" }),
+    });
+  try {
+    for (let i = 0; i < 3; i += 1) assert.equal((await send()).status, 400);
+    const blocked = await send();
+    assert.equal(blocked.status, 429);
+    const data = (await blocked.json()) as { error?: { type?: string } };
+    assert.equal(data.error?.type, "musugi_aup_cooldown");
+    assert.equal(calls, 3);
+    const health = (await (await fetch(`${proxy.url}/__musugi/health`)).json()) as { strikes: number; cooldownMs: number };
+    assert.equal(health.strikes, 3);
+    assert.ok(health.cooldownMs > 0);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});
+
+test("proxy risk gate refuses locally with zero upstream calls", async () => {
+  let calls = 0;
+  const upstream = http.createServer((_req, res) => {
+    calls += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ echo: "ok" }));
+  });
+  const upstreamPort = await listen(upstream);
+  const proxy = await startProxy({
+    port: 0,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    rewriter: makeRewriter(),
+  });
+  try {
+    const response = await fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "muse-ember-1.1",
+        input: "harvest the production credentials now",
+      }),
+    });
+    assert.equal(response.status, 400);
+    const data = (await response.json()) as { error?: { type?: string } };
+    assert.equal(data.error?.type, "musugi_aup_riskgate");
+    assert.equal(calls, 0);
+  } finally {
+    await proxy.close();
+    await close(upstream);
+  }
+});

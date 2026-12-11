@@ -1,0 +1,23 @@
+{
+  "name": "musugi",
+  "version": "0.1.0",
+  "description": "Local anonymizing proxy for AI coding agents used on authorized security engagements",
+  "type": "module",
+  "bin": {
+    "musugi": "./src/cli.ts"
+  },
+  "scripts": {
+    "start": "node src/cli.ts",
+    "test": "node --test test/",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=23.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.0"
+  },
+  "license": "Apache-2.0",
+  "private": true
+}

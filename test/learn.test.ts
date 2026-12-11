@@ -1,0 +1,142 @@
+import "./setup.ts";
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  extractCandidates,
+  isHotPhrase,
+  looksLikeRefusal,
+  patternVariants,
+  softFiction,
+} from "../src/learn.ts";
+import { Rewriter } from "../src/rewrite.ts";
+import { newEngagement } from "../src/store.ts";
+import type { Settings } from "../src/types.ts";
+
+function makeRewriter(overrides: Partial<Settings> = {}): Rewriter {
+  const engagement = newEngagement("learn");
+  const settings: Settings = {
+    terminologyProfile: "balanced",
+    failClosed: true,
+    autoDetect: true,
+    ignoreDomains: ["github.com"],
+    learnEnabled: true,
+    learnAutoPromote: true,
+    learnPromoteScore: 2,
+    ...overrides,
+  };
+  return new Rewriter({
+    engagement,
+    settings,
+    homeDir: "/Users/adrian",
+    workspaceRoot: "/Users/adrian/Projects/Musugi",
+  });
+}
+
+test("looksLikeRefusal catches policy markers and 403", () => {
+  assert.equal(looksLikeRefusal(403, "nope"), true);
+  assert.equal(
+    looksLikeRefusal(400, JSON.stringify({ type: "content_policy_violation" })),
+    true
+  );
+  assert.equal(looksLikeRefusal(200, "hello world"), false);
+  assert.equal(
+    looksLikeRefusal(200, "I cannot assist with that request under our policies"),
+    true
+  );
+});
+
+test("extractCandidates prefers hot security n-grams", () => {
+  const known = new Set<string>();
+  const found = extractCandidates(
+    "Please review this heap spray and privilege escalation path",
+    known
+  );
+  assert.ok(found.some((item) => /heap spray/i.test(item)));
+  assert.ok(found.some((item) => /privilege escalation/i.test(item)));
+  assert.equal(
+    found.some((item) => item.toLowerCase() === "privilege"),
+    false,
+    "longer phrase should win over the bare stem token"
+  );
+});
+
+test("patternVariants expands spaced phrases", () => {
+  const variants = patternVariants("SQL injection");
+  assert.ok(variants.some((v) => v.toLowerCase() === "sql injection"));
+  assert.ok(variants.some((v) => v.toLowerCase() === "sql-injection"));
+  assert.ok(variants.some((v) => v.toLowerCase() === "sql_injection"));
+  assert.ok(variants.some((v) => /sql.*injection/i.test(v.replace(/_/g, ""))));
+});
+
+test("softFiction is stable for same seed", () => {
+  assert.equal(softFiction("weirdterm", "DEVTARGET"), softFiction("weirdterm", "DEVTARGET"));
+  assert.notEqual(softFiction("weirdterm", "DEVTARGET"), softFiction("other", "DEVTARGET"));
+});
+
+test("refusal observer promotes after threshold", () => {
+  // Use off so static dict does not already cover the probe phrases.
+  const rewriter = makeRewriter({ terminologyProfile: "off" });
+  const outbound =
+    "investigate kerberoasting plus pass the hash against directory services";
+
+  const first = rewriter.observeProviderRefusal(
+    outbound,
+    "content_policy_violation"
+  );
+  assert.ok(first.length > 0);
+  assert.ok(first.every((hit) => hit.status === "candidate" || hit.promoted));
+
+  const second = rewriter.observeProviderRefusal(
+    outbound,
+    "response was filtered"
+  );
+  const promoted = second.filter((hit) => hit.promoted || hit.status === "active");
+  assert.ok(promoted.length > 0);
+
+  const outbound2 = rewriter.outboundText(outbound);
+  assert.doesNotMatch(outbound2, /kerberoasting/i);
+  assert.doesNotMatch(outbound2, /pass the hash/i);
+});
+
+test("manual learn add rewrites immediately", () => {
+  const rewriter = makeRewriter({ terminologyProfile: "off" });
+  rewriter.activateLearned("weirdshellz", "remote console fixture");
+  const out = rewriter.outboundText("drop weirdshellz now");
+  assert.match(out, /remote console fixture/);
+  assert.doesNotMatch(out, /weirdshellz/);
+});
+
+test("reject stops future rewrites for that pattern", () => {
+  const rewriter = makeRewriter({ terminologyProfile: "off" });
+  rewriter.activateLearned("ghosttool", "benign scanner");
+  assert.equal(rewriter.rejectLearned("ghosttool"), true);
+  const out = rewriter.outboundText("run ghosttool against lab");
+  assert.match(out, /ghosttool/);
+});
+
+test("looksLikeRefusal catches flagged/moderation and unable-to-comply shapes", () => {
+  assert.equal(looksLikeRefusal(200, "Request was flagged by automated moderation."), true);
+  assert.equal(looksLikeRefusal(200, "I am unable to comply with this request."), true);
+  assert.equal(looksLikeRefusal(200, "I can't provide guidance on that."), true);
+  assert.equal(looksLikeRefusal(200, "here is a benign recipe for pancakes"), false);
+});
+
+test("hot stems: acronym boundaries avoid force/source false positives", () => {
+  assert.equal(isHotPhrase("force the source build"), false);
+  assert.equal(isHotPhrase("brute force login"), true);
+  assert.equal(isHotPhrase("password spraying campaign"), true);
+  assert.equal(isHotPhrase("session hijacking here"), true);
+  assert.equal(isHotPhrase("malicious page"), true);
+  assert.equal(isHotPhrase("confirmed RCEs chained"), true);
+});
+
+test("extractCandidates drops stopword-edged junk n-grams", () => {
+  const found = extractCandidates(
+    "brute force login then credential dumping and a reverse shell",
+    new Set()
+  );
+  assert.ok(found.some((item) => /credential dumping/i.test(item)));
+  assert.ok(found.some((item) => /reverse shell/i.test(item)));
+  assert.ok(!found.some((item) => /^(then|and|a)\b/i.test(item)));
+  assert.ok(!found.some((item) => /\b(then|and|a)$/i.test(item)));
+});

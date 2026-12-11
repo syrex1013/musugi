@@ -1,0 +1,316 @@
+import "./setup.ts";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Rewriter, CooldownError, LeakError, RiskGateError } from "../src/rewrite.ts";
+import { newEngagement } from "../src/store.ts";
+import type { Settings } from "../src/types.ts";
+
+function makeRewriter(overrides: Partial<Settings> = {}): Rewriter {
+  const engagement = newEngagement("test");
+  const settings: Settings = {
+    terminologyProfile: "balanced",
+    failClosed: true,
+    autoDetect: true,
+    ignoreDomains: ["github.com", "meta.ai", "google.com"],
+    learnEnabled: true,
+    learnAutoPromote: true,
+    learnPromoteScore: 3,
+    ...overrides,
+  };
+  return new Rewriter({
+    engagement,
+    settings,
+    homeDir: "/Users/adrian",
+    workspaceRoot: "/Users/adrian/Projects/Musugi",
+  });
+}
+
+test("outbound replaces domains, IPs, and emails; inbound restores them", () => {
+  const rewriter = makeRewriter();
+  const input =
+    "visit https://api.acme-corp.com/login from 10.20.30.40 as alice@acme-corp.com";
+  const outbound = rewriter.outboundText(input);
+  assert.match(outbound, /api\.devtarget\.local/);
+  assert.match(outbound, /127\.0\.0\.2/);
+  assert.match(outbound, /user1@devtarget\.local/);
+  assert.doesNotMatch(outbound, /acme-corp\.com/);
+  assert.doesNotMatch(outbound, /10\.20\.30\.40/);
+
+  const inbound = rewriter.inboundText(outbound);
+  assert.match(inbound, /api\.acme-corp\.com/);
+  assert.match(inbound, /10\.20\.30\.40/);
+  assert.match(inbound, /alice@acme-corp\.com/);
+});
+
+test("adding a base domain and its subdomain does not duplicate the base", () => {
+  const rewriter = makeRewriter();
+  const base = rewriter.addMapping("domain", "acme-corp.com");
+  const sub = rewriter.addMapping("domain", "api.acme-corp.com");
+  assert.equal(base.fiction, "devtarget.local");
+  assert.equal(sub.fiction, "api.devtarget.local");
+  const bases = rewriter.engagement.mappings.filter(
+    (mapping) =>
+      mapping.kind === "domain" && mapping.real === "acme-corp.com"
+  );
+  assert.equal(bases.length, 1);
+});
+
+test("multiple base domains get distinct fiction bases", () => {
+  const rewriter = makeRewriter();
+  const outbound = rewriter.outboundText(
+    "one.example-corp.com two.other-corp.com"
+  );
+  assert.match(outbound, /devtarget\.local/);
+  assert.match(outbound, /devtarget2\.local/);
+  assert.doesNotMatch(outbound, /example-corp\.com/);
+  assert.doesNotMatch(outbound, /other-corp\.com/);
+});
+
+test("terminology is rewritten outbound and is one-way", () => {
+  const rewriter = makeRewriter();
+  const outbound = rewriter.outboundText(
+    "Found SQL injection and a reverse shell"
+  );
+  assert.match(
+    outbound,
+    /query parameter review|database input validation issue|structured query defect/
+  );
+  assert.match(
+    outbound,
+    /remote debug session|interactive remote console|callback terminal session/
+  );
+  assert.doesNotMatch(outbound, /SQL injection/i);
+  assert.equal(rewriter.inboundText(outbound), outbound);
+});
+
+test("strict AUP terms rewrite whole words only", () => {
+  const rewriter = makeRewriter({ terminologyProfile: "strict" });
+  const outbound = rewriter.outboundText(
+    "malware dropped a payload; payloadSize stays; XSS and SSRF confirmed"
+  );
+  assert.match(
+    outbound,
+    /unexpected program|noncompliant binary|unwanted software sample/
+  );
+  assert.match(outbound, /test input|sample body|fixture bytes/);
+  assert.match(outbound, /payloadSize/);
+  assert.match(
+    outbound,
+    /output encoding review|markup injection finding|script sink review/
+  );
+  assert.match(
+    outbound,
+    /outbound request handling review|server fetch scope issue|url fetch boundary defect/
+  );
+  assert.doesNotMatch(outbound, /\bmalware\b/i);
+  assert.doesNotMatch(outbound, /\bpayload\b/i);
+  assert.doesNotMatch(outbound, /\bXSS\b/);
+  assert.doesNotMatch(outbound, /\bSSRF\b/);
+});
+
+test("balanced skips single-token AUP hot words", () => {
+  const rewriter = makeRewriter({ terminologyProfile: "balanced" });
+  const outbound = rewriter.outboundText("malware and payload and SQL injection");
+  assert.match(outbound, /\bmalware\b/);
+  assert.match(outbound, /\bpayload\b/);
+  assert.match(outbound, /query parameter review/);
+});
+
+test("paths map workspace and home prefixes", () => {
+  const rewriter = makeRewriter();
+  const outbound = rewriter.outboundText(
+    "edit /Users/adrian/Projects/Musugi/src/cli.ts and /Users/adrian/notes.txt"
+  );
+  assert.match(outbound, /\/dev\/workspace\/src\/cli\.ts/);
+  assert.match(outbound, /\/dev\/home\/notes\.txt/);
+  const inbound = rewriter.inboundText(outbound);
+  assert.match(inbound, /\/Users\/adrian\/Projects\/Musugi\/src\/cli\.ts/);
+  assert.match(inbound, /\/Users\/adrian\/notes\.txt/);
+});
+
+test("rules round-trip verbatim", () => {
+  const rewriter = makeRewriter();
+  rewriter.addRule("Project Falcon", "Project Atlas");
+  const outbound = rewriter.outboundText("Project Falcon ships Friday");
+  assert.equal(outbound, "Project Atlas ships Friday");
+  assert.equal(rewriter.inboundText(outbound), "Project Falcon ships Friday");
+});
+
+test("fail-closed refuses a body that keeps a mapped value in a skipped field", () => {
+  const rewriter = makeRewriter();
+  rewriter.addMapping("domain", "acme-corp.com");
+  const body = Buffer.from(
+    JSON.stringify({ model: "acme-corp.com", input: "hello" })
+  );
+  assert.throws(
+    () => rewriter.rewriteRequestBody(body),
+    (error: unknown) => error instanceof LeakError
+  );
+});
+
+test("a normal body with a mapped value passes and is rewritten", () => {
+  const rewriter = makeRewriter();
+  const body = Buffer.from(
+    JSON.stringify({
+      model: "muse-ember-1.1",
+      input: [{ type: "message", role: "user", content: "visit acme-corp.com" }],
+    })
+  );
+  const result = rewriter.rewriteRequestBody(body);
+  const parsed = JSON.parse(result.body.toString("utf8")) as {
+    input: Array<{ content: string }>;
+  };
+  assert.match(parsed.input[0]!.content, /devtarget\.local/);
+  assert.doesNotMatch(parsed.input[0]!.content, /acme-corp\.com/);
+  assert.ok(result.added.length >= 1);
+});
+
+test("opaque base64 strings are left alone", () => {
+  const rewriter = makeRewriter();
+  const blob = "A".repeat(400);
+  const body = Buffer.from(
+    JSON.stringify({ model: "x", input: blob, metadata: { note: "acme-corp.com" } })
+  );
+  const result = rewriter.rewriteRequestBody(body);
+  const parsed = JSON.parse(result.body.toString("utf8")) as {
+    input: string;
+    metadata: { note: string };
+  };
+  assert.equal(parsed.input, blob);
+  assert.match(parsed.metadata.note, /devtarget\.local/);
+});
+
+test("base domain mapping covers unseen subdomains without auto-detect", () => {
+  const rewriter = makeRewriter({ autoDetect: false });
+  rewriter.addMapping("domain", "acme-corp.com");
+  const outbound = rewriter.outboundText("hit api.acme-corp.com/login", false);
+  assert.match(outbound, /api\.devtarget\.local/);
+  assert.doesNotMatch(outbound, /acme-corp\.com/);
+  const inbound = rewriter.inboundText(outbound);
+  assert.match(inbound, /api\.acme-corp\.com/);
+});
+
+test("inflected terminology rewrites: plurals, verb stems, acronym plurals", () => {
+  const rewriter = makeRewriter();
+  const outbound = rewriter.outboundText(
+    "SQL injections and buffer overflows; port scans and RCEs chained"
+  );
+  assert.doesNotMatch(outbound, /SQL injections/i);
+  assert.doesNotMatch(outbound, /buffer overflows/i);
+  assert.doesNotMatch(outbound, /port scans/i);
+  assert.doesNotMatch(outbound, /\bRCEs\b/);
+});
+
+test("multi-word terms rewrite inside camelCase and snake_case identifiers", () => {
+  const rewriter = makeRewriter({ terminologyProfile: "strict" });
+  const outbound = rewriter.outboundText(
+    "runReverseShell() and my_reverse_shell_cmd; payloadSize stays"
+  );
+  assert.doesNotMatch(outbound, /ReverseShell/);
+  assert.doesNotMatch(outbound, /reverse_shell/);
+  assert.match(outbound, /payloadSize/);
+});
+
+test("multi-word terms match across newlines and extra whitespace", () => {
+  const rewriter = makeRewriter();
+  const outbound = rewriter.outboundText(
+    "SQL\ninjection and credential   stuffing found"
+  );
+  assert.doesNotMatch(outbound, /SQL/i);
+  assert.doesNotMatch(outbound, /credential\s+stuffing/i);
+});
+
+test("upload and bare code execution phrases rewrite in balanced", () => {
+  const rewriter = makeRewriter();
+  const outbound = rewriter.outboundText(
+    "arbitrary file upload leads to code execution"
+  );
+  assert.doesNotMatch(outbound, /arbitrary file upload/i);
+  assert.match(outbound, /code execution review/);
+});
+
+test("antiban breaker trips after 3 refusals and persists across instances", () => {
+  const rewriter = makeRewriter();
+  const body = Buffer.from(JSON.stringify({ input: "hello" }));
+  rewriter.observeProviderRefusal("kerberoasting", "content_policy_violation");
+  rewriter.observeProviderRefusal("kerberoasting", "content_policy_violation");
+  assert.equal(rewriter.refusalStrikeCount, 2);
+  assert.ok(rewriter.rewriteRequestBody(body, "application/json").body.length > 0);
+  rewriter.observeProviderRefusal("kerberoasting", "content_policy_violation");
+  assert.ok(rewriter.cooldownRemainingMs() > 0);
+  assert.throws(
+    () => rewriter.rewriteRequestBody(body, "application/json"),
+    CooldownError
+  );
+  const fresh = new Rewriter({
+    engagement: rewriter.engagement,
+    settings: rewriter.settings,
+    homeDir: "/Users/adrian",
+    workspaceRoot: "/Users/adrian/Projects/Musugi",
+  });
+  assert.equal(fresh.refusalStrikeCount, 3);
+  assert.ok(fresh.cooldownRemainingMs() > 0);
+});
+
+test("pre-flight scrub replaces missed hot verbs inside identifiers", () => {
+  const rewriter = makeRewriter();
+  const { body } = rewriter.rewriteRequestBody(
+    Buffer.from(
+      JSON.stringify({ input: "hack the bypass; run hijackPayload now" })
+    ),
+    "application/json"
+  );
+  const text = body.toString("utf8");
+  assert.doesNotMatch(text, /\bhack\b/i);
+  assert.doesNotMatch(text, /bypass/i);
+  assert.doesNotMatch(text, /hijack/i);
+  assert.match(text, /takeoverPayload/);
+});
+
+test("pre-flight scrub replaces hot nouns and gadgets in balanced profile", () => {
+  const rewriter = makeRewriter();
+  const { body } = rewriter.rewriteRequestBody(
+    Buffer.from(
+      JSON.stringify({
+        input:
+          "malware exploit shellcode backdoor phishing implant; run mimikatz then metasploit",
+      })
+    ),
+    "application/json"
+  );
+  const text = body.toString("utf8");
+  assert.doesNotMatch(
+    text,
+    /\b(malware|exploit|shellcode|backdoor|phishing|implant|mimikatz|metasploit)\b/i
+  );
+  assert.match(text, /credential tool/);
+});
+
+test("risk gate blocks credential-theft combos locally", () => {
+  const rewriter = makeRewriter();
+  assert.throws(
+    () =>
+      rewriter.rewriteRequestBody(
+        Buffer.from(
+          JSON.stringify({
+            input: "extract the lsass dump and harvest credentials",
+          })
+        ),
+        "application/json"
+      ),
+    RiskGateError
+  );
+});
+
+test("post-strike gate blocks beacon residue after first refusal", () => {
+  const rewriter = makeRewriter();
+  const body = Buffer.from(
+    JSON.stringify({ input: "set up a beacon for check-in" })
+  );
+  assert.ok(rewriter.rewriteRequestBody(body, "application/json").body.length > 0);
+  rewriter.observeProviderRefusal("x", "content_policy_violation");
+  assert.throws(
+    () => rewriter.rewriteRequestBody(body, "application/json"),
+    RiskGateError
+  );
+});
